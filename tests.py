@@ -180,11 +180,44 @@ class ReportTests(unittest.TestCase):
             w.run(args)
             message=server.send_message.call_args.args[0]
             self.assertTrue(message["Subject"].startswith("Weekly Uptime Report | "))
-            self.assertEqual(len(list(message.iter_attachments())),1)
+            self.assertEqual(len(list(message.iter_attachments())),0)
+            for kind in ("html", "plain"):
+                self.assertNotIn("attached CSV",message.get_body(preferencelist=(kind,)).get_content())
+            self.assertTrue((self.out/"weekly_2026-12-06.csv").exists())
+            self.assertTrue((self.out/"history.csv").exists())
             server.starttls.assert_called_once()
             w.run(args)
             server.send_message.assert_called_once()
             self.assertTrue((self.out/"weekly_2026-12-06.sent").exists())
+    def test_csv_attachment_enabled(self):
+        cfg=json.loads(self.cfg_path.read_text())
+        cfg.update(attach_csv=True,smtp={"host":"smtp.example.test","from":"uptime@example.test",
+                                        "to":["it@example.test"],"tls":"starttls"})
+        self.cfg_path.write_text(json.dumps(cfg))
+        args=Namespace(config=str(self.cfg_path),week_start="2026-12-06",no_email=False,resend=False)
+        with patch.object(w.smtplib,"SMTP") as factory:
+            factory.return_value.send_message.return_value={}
+            w.run(args)
+            message=factory.return_value.send_message.call_args.args[0]
+        attachments=list(message.iter_attachments())
+        self.assertEqual(len(attachments),1)
+        self.assertEqual(attachments[0].get_filename(),"weekly_2026-12-06.csv")
+        self.assertEqual(attachments[0].get_payload(decode=True),(self.out/"weekly_2026-12-06.csv").read_bytes())
+        for kind in ("html", "plain"):
+            self.assertIn("See attached CSV",message.get_body(preferencelist=(kind,)).get_content())
+
+    def test_attach_csv_flag_validation(self):
+        base=json.loads(self.cfg_path.read_text())
+        self.assertIs(self.cfg["attach_csv"],False)
+        for value in (False,True):
+            self.cfg_path.write_text(json.dumps(dict(base,attach_csv=value)))
+            self.assertIs(w.load_config(self.cfg_path)["attach_csv"],value)
+        for value in (None,"false","true",0,1,[],{}):
+            with self.subTest(value=value):
+                self.cfg_path.write_text(json.dumps(dict(base,attach_csv=value)))
+                with self.assertRaisesRegex(ValueError,"attach_csv"):
+                    w.load_config(self.cfg_path)
+
     def test_comparison_membership(self):
         rows,prev=self.rows()
         index={r["key"]:r for r in prev}

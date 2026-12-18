@@ -78,6 +78,9 @@ def load_config(path):
                 or logo.password is not None or any(c.isspace() for c in branding["logo_url"])):
             raise ValueError("branding.logo_url must be an absolute HTTPS URL without credentials or whitespace")
     cfg.setdefault("smtp", {})
+    cfg.setdefault("attach_csv", False)
+    if not isinstance(cfg["attach_csv"], bool):
+        raise ValueError("attach_csv must be a boolean")
     return cfg
 
 def period(cfg, start=None, now=None):
@@ -322,6 +325,7 @@ def fmt(v, suffix="",digits=2):
 
 def render(cfg,p,rows):
     esc = lambda v: html.escape(str(v),quote=True)
+    csv_note = " See attached CSV for details." if cfg["attach_csv"] else ""
     overall = rows[0]
     monitors = [r for r in rows if r["scope"]=="monitor"]
     tags = [r for r in rows if r["scope"]=="tag"]
@@ -378,7 +382,7 @@ def render(cfg,p,rows):
 <h2 style="color:{accent}">Composite uptime by tag</h2>{table(tags,False)}
 <h2 style="color:{accent}">Individual monitors</h2>{table(monitors,True)}
 {footer_html}
-<p style="font-size:12px;color:#526076">Source: native Uptime Kuma v2 hourly aggregates. Monitor uptime = up / (up + down). Composite: {esc(method)}. Tag membership and active flags reflect configuration at report generation. Multi-tag monitors appear in every applicable tag but only once overall. Hour coverage = hourly buckets with recorded checks / calendar hours; not wall-clock availability. No custom heartbeat, pending, maintenance, incident or downtime-duration calculation is performed. Average response time is an estimate from available hourly ping means. WoW = percentage-point change, withheld if membership, method or data quality prevents a comparable result. See attached CSV for details.</p></body></html>"""
+<p style="font-size:12px;color:#526076">Source: native Uptime Kuma v2 hourly aggregates. Monitor uptime = up / (up + down). Composite: {esc(method)}. Tag membership and active flags reflect configuration at report generation. Multi-tag monitors appear in every applicable tag but only once overall. Hour coverage = hourly buckets with recorded checks / calendar hours; not wall-clock availability. No custom heartbeat, pending, maintenance, incident or downtime-duration calculation is performed. Average response time is an estimate from available hourly ping means. WoW = percentage-point change, withheld if membership, method or data quality prevents a comparable result.{csv_note}</p></body></html>"""
     plain = [title,range_text+" | "+p["timezone"],"","Overall uptime: "+fmt(overall["uptime_pct"],"%"),"Data quality: "+overall["quality"],"Target: "+target,""]
     for group,items in (("Composite uptime by tag",tags),("Individual monitors",monitors)):
         plain.append(group)
@@ -386,7 +390,7 @@ def render(cfg,p,rows):
             delta=r["change_pp"]
             plain.append(f"{r['name']}: {fmt(r['uptime_pct'],'%')} | WoW {delta:+.2f} pp | {r['target_status']}" if delta is not None else f"{r['name']}: {fmt(r['uptime_pct'],'%')} | WoW N/A | {r['target_status']}")
         plain.append("")
-    plain.append("Native hourly check-based statistics; see CSV and HTML for coverage and methodology.")
+    plain.append("Native hourly check-based statistics; see report for coverage and methodology." + csv_note)
     if organization:
         plain.insert(0, organization)
     if branding["footer"]:
@@ -420,7 +424,8 @@ def send_email(cfg,p,rows,body,plain,range_text,attachment):
     msg["Subject"]=f"{cfg['title']} | {range_text} | {fmt(rows[0]['uptime_pct'],'%')}"
     msg.set_content(plain)
     msg.add_alternative(body,subtype="html")
-    msg.add_attachment(attachment.read_bytes(),maintype="text",subtype="csv",filename=attachment.name)
+    if cfg["attach_csv"]:
+        msg.add_attachment(attachment.read_bytes(),maintype="text",subtype="csv",filename=attachment.name)
     port=int(smtp.get("port",465 if tls=="ssl" else 587 if tls=="starttls" else 25))
     ctx=ssl.create_default_context()
     if tls=="ssl":

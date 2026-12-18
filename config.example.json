@@ -8,6 +8,7 @@
   },
   "database": "/opt/uptime-kuma/data/kuma.db",
   "output_dir": "/var/lib/kuma-weekly",
+  "attach_csv": false,
   "timezone": "America/New_York",
   "target_pct": 99.9,
   "min_hour_bucket_coverage_pct": 100,
