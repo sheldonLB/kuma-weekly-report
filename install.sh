@@ -6,7 +6,7 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 cd "$(dirname "$0")"
-python3 -c 'import sys; from zoneinfo import ZoneInfo; assert sys.version_info >= (3,9), "Python 3.9+ required"; ZoneInfo("America/New_York")'
+python3 -c 'import sys; sys.version_info >= (3,11) or sys.exit("Python 3.11+ required; install a supported Python interpreter"); from zoneinfo import ZoneInfo; ZoneInfo("America/New_York")'
 command -v systemctl >/dev/null
 install -d -m 0755 /opt/kuma-weekly
 install -d -m 0700 /etc/kuma-weekly /var/lib/kuma-weekly

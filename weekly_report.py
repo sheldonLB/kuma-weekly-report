@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Weekly Uptime Kuma v2 SQLite report. Python 3.9+, standard library only."""
+"""Weekly Uptime Kuma v2 SQLite report. Python 3.11+, standard library only."""
+import sys
+
+if sys.version_info < (3, 11):
+    raise SystemExit("Python 3.11+ required")
+
 import argparse
 import csv
 import fcntl
@@ -13,7 +18,6 @@ import re
 import smtplib
 import sqlite3
 import ssl
-import sys
 import tempfile
 from collections import defaultdict
 from contextlib import closing

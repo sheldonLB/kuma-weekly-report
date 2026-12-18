@@ -15,7 +15,7 @@ No other platforms, Python packages, or Uptime Kuma credentials are required.
 ## Requirements
 
 - Existing Uptime Kuma **v2.x** using SQLite, with hourly aggregate history.
-- Python 3.9+ with standard library, systemd, and IANA timezone data (`tzdata`).
+- Python 3.11+ with standard library, systemd, and IANA timezone data (`tzdata`). CI tests Python 3.11 and the latest stable Python 3.
 - SMTP relay reachable from LXC.
 - Read access to Kuma's SQLite database and its WAL/SHM files (if present). Do not change the database's owner, loosen access permissions, or copy just the live .db file to another location: a live WAL database may need its companion files.
 
@@ -25,12 +25,15 @@ The package uses only `monitor`, `monitor_tag`, `tag`, and `stat_hourly` tables.
 
 Transfer and extract the ZIP archive **inside your Uptime Kuma LXC**, not on the Proxmox host. Run these commands in the extracted directory, using root or prefixing privileged commands with `sudo`.
 
-On Debian/Ubuntu if Python or timezone support is missing:
+On Debian/Ubuntu, install Python and timezone support from the distribution repositories:
 
 ```bash
 apt update
 apt install -y python3 tzdata unzip
+python3 --version
 ```
+
+Confirm `python3` is version 3.11 or newer. Older Ubuntu/Debian releases may ship an older Python; upgrade the operating system or provide a supported interpreter before installing. The installer and service both use `python3` (`/usr/bin/python3` in the supplied service).
 
 Find the real SQLite database if the example path does not exist:
 
@@ -216,7 +219,9 @@ These use an artificial v2 SQLite schema and mock SMTP, not your production data
 
 Keep deployment configuration, SMTP password files, real databases, and generated reports private. The included `.gitignore` excludes common local files; it does not remove files already tracked by Git or redact commit history. Share only synthetic monitor data when reporting issues.
 
-The offline test suite runs with `python3 tests.py` on Linux. It uses temporary databases and mocked SMTP and does not require a live Kuma instance. Automated checks run the same suite on Linux.
+The offline test suite runs with `python3 tests.py` on Linux. It uses temporary databases and mocked SMTP and does not require a live Kuma instance. CI runs the suite and checks installer shell syntax using Python 3.11 and the latest stable Python 3 (`3.x`) on `ubuntu-latest`. CI does not start systemd or verify installation against a live Kuma instance.
+
+CI follows GitHub's current `ubuntu-latest` image. With `check-latest: true`, it picks up Python 3.11 patch updates and new stable Python 3 releases automatically. The minimum supported Python version is 3.11; Python 3.10 and older are not supported.
 
 This is an independent reporting utility for Uptime Kuma; references to the upstream project describe compatibility.
 
