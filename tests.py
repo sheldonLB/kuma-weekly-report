@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline tests using a synthetic v2 SQLite schema, no email or real database."""
 import csv
 import json
 import sqlite3

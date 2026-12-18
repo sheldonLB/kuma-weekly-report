@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Weekly Uptime Kuma v2 SQLite report. Python 3.11+, standard library only."""
 import sys
 
 if sys.version_info < (3, 11):

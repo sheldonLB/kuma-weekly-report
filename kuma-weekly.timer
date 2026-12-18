@@ -2,7 +2,7 @@
 Description=Send previous calendar week's Uptime Kuma report every Sunday
 
 [Timer]
-OnCalendar=Sun *-*-* 08:00:00 America/New_York
+OnCalendar=Sun *-*-* 00:00:00 America/New_York
 Persistent=true
 AccuracySec=1min
 Unit=kuma-weekly.service

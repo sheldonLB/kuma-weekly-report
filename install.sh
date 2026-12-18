@@ -2,7 +2,7 @@
 # Install files only. Does not send mail or activate the timer.
 set -eu
 if [ "$(id -u)" -ne 0 ]; then
-    echo "Run as root inside the Uptime Kuma LXC (or with sudo)." >&2
+    echo "This install must be run as root." >&2
     exit 1
 fi
 cd "$(dirname "$0")"
@@ -19,4 +19,4 @@ else
     echo "Existing config preserved: /etc/kuma-weekly/config.json"
 fi
 systemctl daemon-reload
-echo "Installed. Edit /etc/kuma-weekly/config.json, run the no-email test, then enable the timer as described in README.md."
+echo "Installed. Edit /etc/kuma-weekly/config.json, run the no-email test, then enable the timer."
