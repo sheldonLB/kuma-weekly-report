@@ -1,0 +1,26 @@
+{
+  "title": "Weekly Uptime Report",
+  "branding": {
+    "organization": "",
+    "logo_url": "",
+    "accent_color": "#172337",
+    "footer": ""
+  },
+  "database": "/opt/uptime-kuma/data/kuma.db",
+  "output_dir": "/var/lib/kuma-weekly",
+  "timezone": "America/New_York",
+  "target_pct": 99.9,
+  "min_hour_bucket_coverage_pct": 100,
+  "composite_method": "equal_monitor",
+  "tag_grouping": "name",
+  "include_inactive_with_data": true,
+  "smtp": {
+    "host": "smtp.example.com",
+    "port": 587,
+    "tls": "starttls",
+    "from": "uptime@example.com",
+    "to": ["it@example.com"],
+    "username": "",
+    "password_file": "/etc/kuma-weekly/smtp-password"
+  }
+}

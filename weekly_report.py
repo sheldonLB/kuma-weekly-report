@@ -1,0 +1,491 @@
+#!/usr/bin/env python3
+"""Weekly Uptime Kuma v2 SQLite report. Python 3.9+, standard library only."""
+import argparse
+import csv
+import fcntl
+import html
+import io
+import json
+import logging
+import math
+import os
+import re
+import smtplib
+import sqlite3
+import ssl
+import sys
+import tempfile
+from collections import defaultdict
+from contextlib import closing
+from datetime import date, datetime, time, timedelta, timezone
+from email.message import EmailMessage
+from pathlib import Path
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
+
+LOG = logging.getLogger("kuma-weekly")
+VERSION = "1.0"
+FIELDS = [
+    "week_start", "week_end", "timezone", "start_utc", "end_utc_exclusive",
+    "scope", "key", "name", "monitor_id", "monitor_type", "active_now", "tags",
+    "monitor_count", "monitors_with_data", "uptime_pct", "previous_uptime_pct",
+    "change_pp", "comparison_basis", "target_pct", "quality", "target_status",
+    "up_checks", "down_checks", "total_checks", "hours_with_data",
+    "expected_monitor_hours", "hour_bucket_coverage_pct", "avg_response_ms_est",
+    "min_response_ms", "max_response_ms", "composite_method", "generated_utc",
+]
+
+def load_config(path):
+    cfg = json.loads(Path(path).read_text(encoding="utf-8"))
+    for key in ("database", "output_dir"):
+        if not cfg.get(key) or not Path(cfg[key]).is_absolute():
+            raise ValueError(f"{key} must be an absolute path")
+    cfg.setdefault("timezone", "America/New_York")
+    ZoneInfo(cfg["timezone"])
+    cfg.setdefault("target_pct", 99.9)
+    cfg.setdefault("min_hour_bucket_coverage_pct", 100)
+    for key in ("target_pct", "min_hour_bucket_coverage_pct"):
+        if not 0 <= float(cfg[key]) <= 100:
+            raise ValueError(f"{key} must be between 0 and 100")
+        cfg[key] = float(cfg[key])
+    cfg.setdefault("composite_method", "equal_monitor")
+    if cfg["composite_method"] not in ("equal_monitor", "check_weighted"):
+        raise ValueError("composite_method must be equal_monitor or check_weighted")
+    cfg.setdefault("tag_grouping", "name")
+    if cfg["tag_grouping"] not in ("name", "name_value"):
+        raise ValueError("tag_grouping must be name or name_value")
+    cfg.setdefault("include_inactive_with_data", True)
+    cfg.setdefault("title", "Weekly Uptime Report")
+    if not isinstance(cfg["title"], str) or not cfg["title"].strip() or any(c in cfg["title"] for c in "\r\n"):
+        raise ValueError("title must be non-empty text without line breaks")
+    branding = cfg.setdefault("branding", {})
+    if not isinstance(branding, dict):
+        raise ValueError("branding must be an object")
+    for key, default in (("organization", ""), ("logo_url", ""),
+                         ("accent_color", "#172337"), ("footer", "")):
+        branding.setdefault(key, default)
+        if not isinstance(branding[key], str):
+            raise ValueError(f"branding.{key} must be text")
+    if not re.fullmatch(r"#[0-9a-fA-F]{6}", branding["accent_color"]):
+        raise ValueError("branding.accent_color must be a six-digit hex color (#RRGGBB)")
+    if branding["logo_url"]:
+        logo = urlsplit(branding["logo_url"])
+        if (logo.scheme != "https" or not logo.hostname or logo.username is not None
+                or logo.password is not None or any(c.isspace() for c in branding["logo_url"])):
+            raise ValueError("branding.logo_url must be an absolute HTTPS URL without credentials or whitespace")
+    cfg.setdefault("smtp", {})
+    return cfg
+
+def period(cfg, start=None, now=None):
+    tz = ZoneInfo(cfg["timezone"])
+    current = (now or datetime.now(timezone.utc)).astimezone(tz)
+    if start is None:
+        sunday = current.date() - timedelta(days=(current.weekday() + 1) % 7)
+        start = sunday - timedelta(days=7)
+    if start.weekday() != 6:
+        raise ValueError("--week-start must be a Sunday (YYYY-MM-DD)")
+    end = start + timedelta(days=7)
+    s = datetime.combine(start, time.min, tz)
+    e = datetime.combine(end, time.min, tz)
+    if e > current:
+        raise ValueError("Reporting week has not ended")
+    a, b = int(s.timestamp()), int(e.timestamp())
+    if a % 3600 or b % 3600:
+        raise ValueError("Timezone boundaries must align to UTC hours for stat_hourly")
+    return {"start": start, "end": end, "a": a, "b": b, "hours": (b-a)//3600,
+            "timezone": cfg["timezone"]}
+
+def connect_readonly(path):
+    p = Path(path).resolve(strict=True)
+    conn = sqlite3.connect(p.as_uri() + "?mode=ro", uri=True, timeout=15)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only=ON")
+    return conn
+
+def columns(conn, table):
+    # Only called with fixed table names.
+    return {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+
+def check_schema(conn):
+    requirements = {
+        "monitor": {"id", "name", "type", "active"},
+        "stat_hourly": {"monitor_id", "timestamp", "up", "down"},
+        "monitor_tag": {"monitor_id", "tag_id"},
+        "tag": {"id", "name"},
+    }
+    for table, needed in requirements.items():
+        missing = needed - columns(conn, table)
+        if missing:
+            raise ValueError(f"Unsupported Kuma schema: {table} missing {', '.join(sorted(missing))}. Requires Kuma v2 SQLite hourly statistics.")
+    return columns(conn, "stat_hourly"), columns(conn, "monitor_tag")
+
+def read_source(cfg, periods):
+    """Read only metadata and fixed hourly aggregates in a short consistent snapshot."""
+    result = {}
+    with closing(connect_readonly(cfg["database"])) as conn:
+        conn.execute("BEGIN")
+        stat_cols, mt_cols = check_schema(conn)
+        monitors = {r["id"]: dict(r) for r in conn.execute(
+            "SELECT id, name, type, active FROM monitor WHERE type <> 'group'")}
+        tags = defaultdict(list)
+        value = "mt.value" if "value" in mt_cols else "NULL"
+        for r in conn.execute(f"""SELECT mt.monitor_id, t.id, t.name, {value} AS value
+                    FROM monitor_tag mt JOIN tag t ON mt.tag_id=t.id
+                    ORDER BY t.name, t.id"""):
+            if r["monitor_id"] in monitors:
+                tags[r["monitor_id"]].append((r["id"], str(r["name"]), str(r["value"] or "")))
+        for mid, m in monitors.items():
+            m["tags"] = sorted(set(tags[mid]), key=lambda t:(t[1].casefold(), t[2], t[0]))
+        pfields = [col if col in stat_cols else f"NULL AS {col}" for col in ("ping","ping_min","ping_max")]
+        for p in periods:
+            stats = defaultdict(list)
+            seen = set()
+            query = f"""SELECT monitor_id, timestamp, up, down, {', '.join(pfields)}
+                     FROM stat_hourly WHERE timestamp >= ? AND timestamp < ?
+                     ORDER BY monitor_id, timestamp"""
+            for r in conn.execute(query, (p["a"],p["b"])):
+                mid, ts = r["monitor_id"], r["timestamp"]
+                if mid not in monitors:
+                    continue
+                if not isinstance(ts, int) or ts % 3600:
+                    raise ValueError("Unexpected stat_hourly timestamp; expected UTC Unix seconds on an hour boundary")
+                if (mid, ts) in seen:
+                    raise ValueError(f"Duplicate hourly statistics for monitor {mid}, timestamp {ts}; investigate Kuma database before reporting")
+                seen.add((mid, ts))
+                if any(not isinstance(r[k], int) or r[k] < 0 for k in ("up","down")):
+                    raise ValueError(f"Invalid up/down counters for monitor {mid}, timestamp {ts}")
+                if r["up"] + r["down"] > 0:
+                    stats[mid].append(dict(r))
+            result[p["start"]] = stats
+        conn.rollback()
+    return monitors, result
+
+def percent(num, denom):
+    return 100.0 * num / denom if denom else None
+
+def number(x):
+    return float(x) if x is not None and math.isfinite(float(x)) and float(x) >= 0 else None
+
+def monitor_row(m, records, p):
+    up, down = sum(r["up"] for r in records), sum(r["down"] for r in records)
+    # An estimated average of available native per-hour ping means,
+    # weighted by successful native checks; no raw samples are read.
+    ping = [(number(r["ping"]),r["up"]) for r in records if r["up"]>0 and r["ping"] is not None]
+    ping = [(v,n) for v,n in ping if v is not None]
+    lows = [number(r["ping_min"]) for r in records if r["up"] > 0 and r["ping_min"] is not None]
+    highs = [number(r["ping_max"]) for r in records if r["up"] > 0 and r["ping_max"] is not None]
+    lows, highs = [v for v in lows if v is not None], [v for v in highs if v is not None]
+    return dict(scope="monitor", key=f"monitor:{m['id']}", name=m["name"], monitor_id=m["id"],
+                monitor_type=m["type"], active_now=bool(m["active"]),
+                tags="; ".join(sorted({name + (f": {val}" if val else "") for _,name,val in m["tags"]})),
+                monitor_count=1, monitors_with_data=int(bool(up+down)), uptime_pct=percent(up,up+down),
+                up_checks=up, down_checks=down,total_checks=up+down, hours_with_data=len(records),
+                expected_monitor_hours=p["hours"], hour_bucket_coverage_pct=percent(len(records),p["hours"]),
+                avg_response_ms_est=(sum(v*n for v,n in ping)/sum(n for _,n in ping)) if ping else None,
+                min_response_ms=min(lows) if lows else None, max_response_ms=max(highs) if highs else None,
+                composite_method="native_check_ratio", members=(m["id"],))
+
+def composite(rows, scope, key, name, cfg):
+    u, d = sum(r["up_checks"] for r in rows),sum(r["down_checks"] for r in rows)
+    scores = [r["uptime_pct"] for r in rows if r["uptime_pct"] is not None]
+    hours = sum(r["hours_with_data"] for r in rows)
+    expected = sum(r["expected_monitor_hours"] for r in rows)
+    score = (sum(scores)/len(scores) if scores else None) if cfg["composite_method"] == "equal_monitor" else percent(u,u+d)
+    return dict(scope=scope,key=key,name=name,monitor_count=len(rows),monitors_with_data=len(scores),
+                uptime_pct=score, up_checks=u,down_checks=d,total_checks=u+d,hours_with_data=hours,
+                expected_monitor_hours=expected,hour_bucket_coverage_pct=percent(hours,expected),
+                composite_method=cfg["composite_method"],members=tuple(sorted(r["monitor_id"] for r in rows)))
+
+def make_rows(cfg, p, monitors, stats):
+    individual, tagged, tag_names = [], defaultdict(list), {}
+    for mid,m in monitors.items():
+        records = stats.get(mid, [])
+        if not m["active"] and (not cfg["include_inactive_with_data"] or not records):
+            continue
+        row = monitor_row(m, records, p)
+        individual.append(row)
+        groups = {}
+        for tid,name,value in m["tags"]:
+            key = f"tag:{tid}"
+            if cfg["tag_grouping"] == "name_value":
+                key += ":" + json.dumps(value, ensure_ascii=False)
+                name += f": {value}" if value else ": (no value)"
+            groups[key] = name
+        if not groups:
+            groups["tag:untagged"] = "Untagged"
+        for key,name in groups.items():
+            tagged[key].append(row)
+            tag_names[key] = name
+    overall = composite(individual,"overall","overall","Overall",cfg)
+    groups = [composite(rows,"tag",k,tag_names[k],cfg) for k,rows in tagged.items()]
+    output = [overall] + sorted(groups,key=lambda r:r["name"].casefold()) + sorted(individual,key=lambda r:str(r["name"]).casefold())
+    for r in output:
+        coverage = r["hour_bucket_coverage_pct"]
+        if r["uptime_pct"] is None:
+            r["quality"],r["target_status"] = "NO DATA","N/A"
+        elif r["monitors_with_data"] != r["monitor_count"] or coverage is None or coverage < cfg["min_hour_bucket_coverage_pct"]:
+            r["quality"],r["target_status"] = "PARTIAL","Review data"
+        else:
+            r["quality"],r["target_status"] = "OK", "Meets target" if r["uptime_pct"] >= cfg["target_pct"] else "Below target"
+        r.update(week_start=p["start"].isoformat(),week_end=(p["end"]-timedelta(days=1)).isoformat(),
+                 timezone=p["timezone"],start_utc=datetime.fromtimestamp(p["a"],timezone.utc).isoformat(),
+                 end_utc_exclusive=datetime.fromtimestamp(p["b"],timezone.utc).isoformat(),
+                 target_pct=cfg["target_pct"],generated_utc=datetime.now(timezone.utc).isoformat())
+    return output
+
+def read_previous(folder, p):
+    path = folder / f"weekly_{p['start'].isoformat()}.csv"
+    if not path.exists():
+        return None
+    with path.open(newline="",encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f)
+        if not {"key","uptime_pct","quality","composite_method","member_ids","timezone","week_start","week_end"}.issubset(reader.fieldnames or []):
+            raise ValueError(f"Previous report format not recognized: {path}")
+        rows = list(reader)
+        if any(r["week_start"] != p["start"].isoformat()
+               or r["week_end"] != (p["end"]-timedelta(days=1)).isoformat()
+               or r["timezone"] != p["timezone"] for r in rows):
+            raise ValueError(f"Previous report period/timezone mismatch: {path}")
+        return {r["key"]:r for r in rows}
+
+def member_ids(r):
+    return r.get("member_ids") if "member_ids" in r else ";".join(str(i) for i in r["members"])
+
+def compare(rows, previous, basis):
+    for r in rows:
+        prv = previous.get(r["key"])
+        r.update(previous_uptime_pct=None,change_pp=None,comparison_basis="No prior data")
+        if prv is None or prv.get("uptime_pct") in (None,""):
+            continue
+        old = float(prv["uptime_pct"])
+        r["previous_uptime_pct"] = old
+        if r["composite_method"] != prv["composite_method"] or member_ids(r) != member_ids(prv):
+            r["comparison_basis"] = "Membership/method changed"
+        elif r["quality"] != "OK" or prv["quality"] != "OK":
+            r["comparison_basis"] = "Partial data; delta withheld"
+        else:
+            r["comparison_basis"] = basis
+            r["change_pp"] = r["uptime_pct"] - old
+
+def safe_cell(v):
+    # Avoid interpreting monitor names/tag values as spreadsheet formulas.
+    if isinstance(v, str) and v.lstrip().startswith(("=","+","-","@")):
+        return "'" + v
+    return v
+
+def csv_bytes(rows):
+    stream = io.StringIO(newline="")
+    writer = csv.DictWriter(stream, fieldnames=FIELDS+["member_ids"], extrasaction="ignore")
+    writer.writeheader()
+    for r in rows:
+        d = dict(r)
+        d["member_ids"] = member_ids(r)
+        for field,value in list(d.items()):
+            if isinstance(value,float):
+                d[field] = f"{value:.8f}"
+                continue
+            if field in ("name","tags","monitor_type","key"):
+                d[field] = safe_cell(value)
+        writer.writerow(d)
+    return stream.getvalue().encode("utf-8-sig")
+
+def atomic_write(path,data):
+    fd,tmp = tempfile.mkstemp(prefix=".tmp-",dir=path.parent)
+    try:
+        with os.fdopen(fd,"wb") as stream:
+            stream.write(data)
+        os.replace(tmp,path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+def rebuild_history(folder):
+    all_rows = []
+    for path in sorted(folder.glob("weekly_????-??-??.csv")):
+        with path.open(encoding="utf-8-sig",newline="") as f:
+            reader = csv.DictReader(f)
+            if reader.fieldnames != FIELDS+["member_ids"]:
+                raise ValueError(f"Unexpected CSV schema: {path}")
+            all_rows.extend(reader)
+    out = io.StringIO(newline="")
+    writer = csv.DictWriter(out,fieldnames=FIELDS+["member_ids"])
+    writer.writeheader()
+    writer.writerows(all_rows)
+    atomic_write(folder/"history.csv",out.getvalue().encode("utf-8-sig"))
+
+def fmt(v, suffix="",digits=2):
+    return "N/A" if v is None else f"{v:,.{digits}f}{suffix}"
+
+def render(cfg,p,rows):
+    esc = lambda v: html.escape(str(v),quote=True)
+    overall = rows[0]
+    monitors = [r for r in rows if r["scope"]=="monitor"]
+    tags = [r for r in rows if r["scope"]=="tag"]
+    range_text = f"{p['start'].strftime('%b %d, %Y')} – {(p['end']-timedelta(days=1)).strftime('%b %d, %Y')}"
+    target = fmt(cfg["target_pct"],"%")
+    method = "Equal-weight average of available monitor uptime percentages" if cfg["composite_method"]=="equal_monitor" else "Total up checks divided by total recorded checks"
+    title = cfg["title"]
+    branding = cfg["branding"]
+    accent = branding["accent_color"]
+    organization = branding["organization"]
+    logo = (f'<p><img src="{esc(branding["logo_url"])}" alt="{esc(organization or title)}" width="160" style="max-width:160px;height:auto"></p>'
+            if branding["logo_url"] else "")
+    organization_html = f'<p style="color:{accent};font-weight:bold">{esc(organization)}</p>' if organization else ""
+    footer_html = f'<p style="font-size:12px;color:#526076;white-space:pre-line">{esc(branding["footer"])}</p>' if branding["footer"] else ""
+    def table(items, individual):
+        headers = ["Monitor" if individual else "Tag", "Uptime","WoW (pp)","Up checks","Down checks","Hour coverage","Status"]
+        if individual:
+            headers += ["Avg ms (est.)","Tags"]
+        else:
+            headers.insert(1,"Monitors w/data")
+        h = "".join(f'<th style="background:#edf2f7;padding:8px;text-align:left;border-bottom:1px solid #cbd5e1">{esc(x)}</th>' for x in headers)
+        body = []
+        for r in items:
+            delta = r["change_pp"]
+            status = r["target_status"]
+            color = "#087443" if status=="Meets target" else "#a12626" if status=="Below target" else "#795500"
+            vals = [r["name"] + (" (inactive now)" if individual and not r["active_now"] else ""),fmt(r["uptime_pct"],"%"),"N/A" if delta is None else f"{delta:+.2f}",f"{r['up_checks']:,}",f"{r['down_checks']:,}",fmt(r["hour_bucket_coverage_pct"],"%"),status]
+            if individual: vals += [fmt(r["avg_response_ms_est"],"",1),r["tags"] or "Untagged"]
+            else: vals.insert(1,f"{r['monitors_with_data']}/{r['monitor_count']}")
+            status_idx = 6 if individual else 7
+            cells = "".join(f'<td style="padding:8px;border-bottom:1px solid #e2e8f0;vertical-align:top;{"color:"+color+";font-weight:bold;" if i==status_idx else ""}">{esc(v)}</td>' for i,v in enumerate(vals))
+            body.append("<tr>"+cells+"</tr>")
+        return '<table width="100%" cellspacing="0" style="border-collapse:collapse;font-size:13px"><thead><tr>'+h+"</tr></thead><tbody>"+("".join(body) or f'<tr><td colspan="{len(headers)}">No monitors</td></tr>')+"</tbody></table>"
+    partial=sum(r["quality"]!="OK" for r in monitors)
+    below=sum(r["target_status"]=="Below target" for r in monitors)
+    warning = (f'<p style="background:#fff4d8;padding:12px;color:#795500"><strong>Data quality:</strong> {partial} monitor(s) have partial or missing data. Scores are based on recorded checks only; review coverage.</p>' if partial else "")
+    if not overall["monitors_with_data"]:
+        warning += '<p style="background:#fff4d8;padding:12px;color:#795500"><strong>No recorded monitoring data.</strong> Verify monitor history retention, database path, and reporting period.</p>'
+    delta=overall["change_pp"]
+    summary = [
+        ("Overall uptime",fmt(overall["uptime_pct"],"%")),
+        ("Week over week","N/A" if delta is None else f"{delta:+.2f} pp"),
+        ("Monitors with data",f"{overall['monitors_with_data']}/{overall['monitor_count']}"),
+        ("Below target",str(below)),
+        ("Down checks",f"{overall['down_checks']:,}"),
+        ("Hour coverage",fmt(overall["hour_bucket_coverage_pct"],"%")),
+    ]
+    cards="".join(f'<td style="padding:12px;background:#f1f5f9;border:3px solid white"><small>{esc(a)}</small><br><strong style="font-size:21px">{esc(b)}</strong></td>' for a,b in summary)
+    html_body = f"""<!doctype html><html><head><meta charset="utf-8"><title>{esc(title)}</title></head>
+<body style="font-family:Arial,sans-serif;color:#172337;max-width:1100px;margin:20px auto;padding:10px">
+{logo}{organization_html}<h1 style="font-size:24px;margin-bottom:4px;color:{accent}">{esc(title)}</h1><p style="margin-top:0;color:#526076">{esc(range_text)} | {esc(p['timezone'])} | {p['hours']} calendar hours | Target {esc(target)}</p>
+<table width="100%" cellspacing="0"><tr>{cards}</tr></table>
+<p>Overall data quality: <strong>{esc(overall['quality'])}</strong> · Comparison: {esc(overall['comparison_basis'])}</p>{warning}
+<h2 style="color:{accent}">Composite uptime by tag</h2>{table(tags,False)}
+<h2 style="color:{accent}">Individual monitors</h2>{table(monitors,True)}
+{footer_html}
+<p style="font-size:12px;color:#526076">Source: native Uptime Kuma v2 hourly aggregates. Monitor uptime = up / (up + down). Composite: {esc(method)}. Tag membership and active flags reflect configuration at report generation. Multi-tag monitors appear in every applicable tag but only once overall. Hour coverage = hourly buckets with recorded checks / calendar hours; not wall-clock availability. No custom heartbeat, pending, maintenance, incident or downtime-duration calculation is performed. Average response time is an estimate from available hourly ping means. WoW = percentage-point change, withheld if membership, method or data quality prevents a comparable result. See attached CSV for details.</p></body></html>"""
+    plain = [title,range_text+" | "+p["timezone"],"","Overall uptime: "+fmt(overall["uptime_pct"],"%"),"Data quality: "+overall["quality"],"Target: "+target,""]
+    for group,items in (("Composite uptime by tag",tags),("Individual monitors",monitors)):
+        plain.append(group)
+        for r in items:
+            delta=r["change_pp"]
+            plain.append(f"{r['name']}: {fmt(r['uptime_pct'],'%')} | WoW {delta:+.2f} pp | {r['target_status']}" if delta is not None else f"{r['name']}: {fmt(r['uptime_pct'],'%')} | WoW N/A | {r['target_status']}")
+        plain.append("")
+    plain.append("Native hourly check-based statistics; see CSV and HTML for coverage and methodology.")
+    if organization:
+        plain.insert(0, organization)
+    if branding["footer"]:
+        plain.extend(["", branding["footer"]])
+    return html_body,"\n".join(plain),range_text
+
+def send_email(cfg,p,rows,body,plain,range_text,attachment):
+    smtp = cfg["smtp"]
+    host = smtp.get("host")
+    sender = smtp.get("from")
+    recipients = smtp.get("to")
+    if not host or not sender or not isinstance(recipients,list) or not recipients:
+        raise ValueError("SMTP requires host, from, and non-empty to list")
+    tls=smtp.get("tls","starttls")
+    if tls not in ("starttls","ssl","none"):
+        raise ValueError("SMTP tls must be starttls, ssl or none")
+    username=smtp.get("username","")
+    password=None
+    if username:
+        if tls=="none":
+            raise ValueError("Refusing to send authentication credentials over unencrypted SMTP")
+        if smtp.get("password_file"):
+            password=Path(smtp["password_file"]).read_text().rstrip("\r\n")
+        else:
+            password=os.environ.get("KUMA_SMTP_PASSWORD")
+        if not password:
+            raise ValueError("SMTP username set, but no password file or KUMA_SMTP_PASSWORD")
+    msg=EmailMessage()
+    msg["From"]=sender
+    msg["To"]=", ".join(recipients)
+    msg["Subject"]=f"{cfg['title']} | {range_text} | {fmt(rows[0]['uptime_pct'],'%')}"
+    msg.set_content(plain)
+    msg.add_alternative(body,subtype="html")
+    msg.add_attachment(attachment.read_bytes(),maintype="text",subtype="csv",filename=attachment.name)
+    port=int(smtp.get("port",465 if tls=="ssl" else 587 if tls=="starttls" else 25))
+    ctx=ssl.create_default_context()
+    if tls=="ssl":
+        server=smtplib.SMTP_SSL(host,port,timeout=30,context=ctx)
+    else:
+        server=smtplib.SMTP(host,port,timeout=30)
+    with server:
+        if tls=="starttls":
+            server.ehlo()
+            server.starttls(context=ctx)
+            server.ehlo()
+        if username: server.login(username,password)
+        refused=server.send_message(msg)
+        if refused:
+            raise RuntimeError(f"SMTP refused {len(refused)} recipient(s); some recipients may have received the report")
+    LOG.info("SMTP accepted report for %d recipient(s)",len(recipients))
+
+def run(args):
+    cfg=load_config(args.config)
+    p=period(cfg, date.fromisoformat(args.week_start) if args.week_start else None)
+    prior=period(cfg,p["start"]-timedelta(days=7))
+    folder=Path(cfg["output_dir"])
+    folder.mkdir(parents=True,exist_ok=True)
+    with (folder/".report.lock").open("a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        date_key=p["start"].isoformat()
+        marker=folder/f"weekly_{date_key}.sent"
+        if marker.exists() and not args.resend:
+            LOG.info("Report already sent; preserving saved snapshot. Use --resend to deliberately regenerate/send again.")
+            return
+        prior_rows=read_previous(folder,prior)
+        monitors, stats=read_source(cfg,[p] if prior_rows is not None else [prior,p])
+        rows=make_rows(cfg,p,monitors,stats[p["start"]])
+        if prior_rows is None:
+            calculated=make_rows(cfg,prior,monitors,stats[prior["start"]])
+            prior_rows={r["key"]:r for r in calculated}
+            basis="Reconstructed using current tags"
+        else:
+            basis="Saved prior report"
+        compare(rows,prior_rows,basis)
+        body,plain,range_text=render(cfg,p,rows)
+        path=folder/f"weekly_{date_key}.csv"
+        preview=folder/f"weekly_{date_key}.html"
+        if not rows[0]["monitors_with_data"]:
+            LOG.warning("No recorded checks in reporting week; report will display N/A, not 100%%")
+        atomic_write(path,csv_bytes(rows))
+        atomic_write(preview,body.encode("utf-8"))
+        rebuild_history(folder)
+        LOG.info("Saved %s, HTML preview and cumulative history.csv (%d monitor rows)",path,len([r for r in rows if r["scope"]=="monitor"]))
+        if not args.no_email:
+            send_email(cfg,p,rows,body,plain,range_text,path)
+            atomic_write(marker,datetime.now(timezone.utc).isoformat().encode("utf-8"))
+        LOG.info("Overall: %s; quality: %s",fmt(rows[0]["uptime_pct"],"%"),rows[0]["quality"])
+
+def main():
+    os.umask(0o077)
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config",default="/etc/kuma-weekly/config.json")
+    parser.add_argument("--week-start",help="Completed Sunday YYYY-MM-DD; default previous calendar week")
+    parser.add_argument("--no-email",action="store_true",help="Generate files without sending email")
+    parser.add_argument("--resend",action="store_true",help="Explicitly send an already-sent week again")
+    args=parser.parse_args()
+    logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(message)s")
+    try:
+        run(args)
+    except (OSError,ValueError,sqlite3.Error,smtplib.SMTPException,RuntimeError) as exc:
+        LOG.error("%s",exc)
+        return 1
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())

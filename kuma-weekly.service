@@ -1,0 +1,14 @@
+[Unit]
+Description=Uptime Kuma weekly uptime report
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/kuma-weekly/weekly_report.py --config /etc/kuma-weekly/config.json
+StateDirectory=kuma-weekly
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+TimeoutStartSec=180
