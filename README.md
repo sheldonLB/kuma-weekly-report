@@ -44,7 +44,7 @@ Update these values; leave the other settings at their defaults to start:
 
 If your mail server requires a login, set `smtp.username` and follow [SMTP authentication](#smtp-authentication) below. Otherwise, leave the username blank.
 
-The default reporting timezone is `America/New_York`, with delivery on Sundays at 8 AM. To change it, see [Schedule and timezone](#schedule-and-timezone).
+The default reporting timezone is `America/New_York`, with delivery on Sundays at midnight. To change it, see [Schedule and timezone](#schedule-and-timezone).
 
 ### 3. Preview and send
 
@@ -65,7 +65,11 @@ Check that the email arrived. If it did not, inspect the logs with `journalctl -
 
 ### 4. Schedule
 
+Generate the timer from your configured timezone, then enable it:
+
 ```bash
+python3 /opt/kuma-weekly/configure_timer.py
+systemctl daemon-reload
 systemctl enable --now kuma-weekly.timer
 systemctl list-timers --all kuma-weekly.timer
 ```
@@ -99,12 +103,15 @@ Enter only the password. Use `starttls` or `ssl` when authenticating; the script
 
 ### Schedule and timezone
 
-To change the timezone, update `timezone` in `/etc/kuma-weekly/config.json` and the timezone in `OnCalendar` in `/etc/systemd/system/kuma-weekly.timer`. Edit `OnCalendar` to change delivery time too. After editing the timer:
+Set `timezone` in `/etc/kuma-weekly/config.json`; it controls both reporting boundaries and the generated timer's timezone. After changing it, regenerate and reload the timer:
 
 ```bash
+python3 /opt/kuma-weekly/configure_timer.py
 systemctl daemon-reload
 systemctl restart kuma-weekly.timer
 ```
+
+Timezone changes take effect in the report immediately, but the timer requires the commands above. The repository's `kuma-weekly.timer` is a template containing `@TIMEZONE@`; do not copy it directly into systemd. The installer generates `/etc/systemd/system/kuma-weekly.timer` from it. To change delivery time, edit `OnCalendar` in `/opt/kuma-weekly/kuma-weekly.timer`, keeping `@TIMEZONE@`, then regenerate and reload as above. Reinstalling restores the supplied template.
 
 The reporting week follows the configured timezone, including daylight-saving changes. Week boundaries must align to UTC hours because Kuma's source data uses hourly buckets. The timer catches up after downtime by reporting the latest completed week; older missed weeks require manual backfilling.
 
@@ -143,7 +150,7 @@ All settings are in `/etc/kuma-weekly/config.json`, initially copied from [confi
 | branding.footer | Optional plain-text footer in HTML and text reports. Default empty. |
 | database | Absolute path to the real Kuma SQLite DB. |
 | output_dir | Default `/var/lib/kuma-weekly`. Keep it private; if changed, ensure the directory exists and is writable. |
-| timezone | `America/New_York`. Changing this requires adjusting timer timezone too. |
+| timezone | Default `America/New_York`. Used by the report and timer generator; regenerate and reload the timer after changing it. |
 | target_pct | Default 99.90%. |
 | min_hour_bucket_coverage_pct | Default 100. Rows with missing hourly buckets are flagged PARTIAL, with no pass/fail or WoW delta. Can be lowered deliberately if appropriate for long-interval monitoring. |
 | composite_method | `equal_monitor` recommended, or `check_weighted`. |
@@ -191,7 +198,7 @@ These use an artificial v2 SQLite schema and mock SMTP. The tests cover DST boun
 - "unable to open database file": confirm path and rights for DB directory, WAL and SHM files.
 - Locked DB: rerun outside Kuma's maintenance window.
 - No email: check `journalctl -u kuma-weekly.service -n 100 --no-pager`, SMTP connectivity, TLS mode, relay authorization and routing. Do not bypass certificate checking.
-- Timer not found: run `systemctl daemon-reload`, validate the timer with `systemd-analyze calendar 'Sun *-*-* 08:00:00 America/New_York'` (adjust for your schedule) and check the machine clock/timezone.
+- Timer not found: regenerate it with `python3 /opt/kuma-weekly/configure_timer.py`, run `systemctl daemon-reload`, validate the schedule with `systemd-analyze calendar 'Sun *-*-* 00:00:00 America/New_York'` (adjust for your timezone and schedule) and check the machine clock/timezone.
 - Missing tag or monitor: verify Kuma's current monitor tags and the include-inactive setting.
 
 ## License

@@ -11,12 +11,14 @@ command -v systemctl >/dev/null
 install -d -m 0755 /opt/kuma-weekly
 install -d -m 0700 /etc/kuma-weekly /var/lib/kuma-weekly
 install -m 0755 weekly_report.py /opt/kuma-weekly/weekly_report.py
+install -m 0755 configure_timer.py /opt/kuma-weekly/configure_timer.py
 install -m 0644 kuma-weekly.service /etc/systemd/system/kuma-weekly.service
-install -m 0644 kuma-weekly.timer /etc/systemd/system/kuma-weekly.timer
+install -m 0644 kuma-weekly.timer /opt/kuma-weekly/kuma-weekly.timer
 if [ ! -e /etc/kuma-weekly/config.json ]; then
     install -m 0600 config.example.json /etc/kuma-weekly/config.json
 else
     echo "Existing config preserved: /etc/kuma-weekly/config.json"
 fi
+python3 /opt/kuma-weekly/configure_timer.py
 systemctl daemon-reload
-echo "Installed. Edit /etc/kuma-weekly/config.json, run the no-email test, then enable the timer."
+echo "Installed. Edit /etc/kuma-weekly/config.json, run the no-email test, regenerate the timer, then enable it (see README)."

@@ -2,6 +2,8 @@
 import csv
 import json
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from argparse import Namespace
@@ -10,6 +12,30 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 import weekly_report as w
+from configure_timer import render_timer
+
+
+class TimerTests(unittest.TestCase):
+    def test_configured_timezone_in_generated_timer(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            config = root / "config.json"
+            output = root / "kuma-weekly.timer"
+            config.write_text(json.dumps({"timezone": "America/Los_Angeles"}))
+            subprocess.run([sys.executable, str(Path(__file__).with_name("configure_timer.py")),
+                            "--config", str(config), "--output", str(output)], check=True,
+                           capture_output=True)
+            timer = output.read_text()
+            self.assertIn("OnCalendar=Sun *-*-* 00:00:00 America/Los_Angeles", timer)
+            self.assertNotIn("@TIMEZONE@", timer)
+            self.assertIn("Persistent=true", timer)
+
+    def test_default_and_invalid_timezones(self):
+        template = "OnCalendar=Sun *-*-* 00:00:00 @TIMEZONE@\n"
+        self.assertIn("America/New_York", render_timer({}, template))
+        for timezone_name in ("Invalid/Timezone", "UTC\nUnit=other.service", "", None):
+            with self.subTest(timezone=timezone_name), self.assertRaises((ValueError, KeyError)):
+                render_timer({"timezone": timezone_name}, template)
 
 class ReportTests(unittest.TestCase):
     def setUp(self):
