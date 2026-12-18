@@ -63,6 +63,18 @@ systemctl start kuma-weekly.service
 
 Check that the email arrived. If it did not, inspect the logs with `journalctl -u kuma-weekly.service -n 50 --no-pager`.
 
+To test SMTP separately, send a short test message to every address in `smtp.to`:
+
+```bash
+python3 /opt/kuma-weekly/weekly_report.py --test-email
+```
+
+This uses your configured server, TLS, and authentication settings. It does not read
+the Kuma database, generate reports, or create send markers, and can be repeated.
+The subject ends with `SMTP test`. A successful log means the SMTP server accepted
+the message; check the recipient inbox (and spam folder) to confirm delivery.
+Use `--test-email` alone, or with `--config` for a different configuration file.
+
 ### 4. Schedule
 
 Generate the timer from your configured timezone, then enable it:
@@ -122,6 +134,20 @@ systemctl disable --now kuma-weekly.timer
 ```
 
 ### Past weeks and resending
+
+To send this week's data before the week ends:
+
+```bash
+python3 /opt/kuma-weekly/weekly_report.py --current-week
+```
+
+Add `--no-email` to preview first. The email is labeled "Week to date" and includes
+only completed hourly buckets, with the exact cutoff shown. Coverage measures
+elapsed hours since Sunday; missing earlier records still produce partial coverage.
+Week-over-week changes are withheld. Files use `week_to_date_YYYY-MM-DD` and stay
+out of `history.csv`. A separate send marker prevents duplicate sends without
+blocking the regular completed-week report. Use `--current-week --resend` to send
+an updated snapshot. `--current-week` cannot be combined with `--week-start`.
 
 Choose a Sunday whose reporting week has already ended:
 

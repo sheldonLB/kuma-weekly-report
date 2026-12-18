@@ -163,6 +163,49 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(index["monitor:1"]["hours_with_data"],168)
         self.assertIn("'=missing",w.csv_bytes(rows).decode("utf-8-sig"))
         self.assertIn("Composite uptime by tag",w.render(self.cfg,self.p,rows)[0])
+
+    def test_current_week_boundaries(self):
+        now=datetime(2026,12,18,22,37,tzinfo=timezone.utc)
+        p=w.period(self.cfg,now=now,current_week=True)
+        self.assertEqual(p["start"],date(2026,12,13))
+        self.assertEqual(p["b"],int(datetime(2026,12,18,22,tzinfo=timezone.utc).timestamp()))
+        self.assertEqual(p["hours"],137)
+        with self.assertRaisesRegex(ValueError,"No completed hourly"):
+            w.period(self.cfg,now=datetime(2026,12,13,5,30,tzinfo=timezone.utc),current_week=True)
+        dst=w.period(self.cfg,now=datetime(2026,3,9,4,tzinfo=timezone.utc),current_week=True)
+        self.assertEqual(dst["hours"],23)
+
+    def test_current_week_send_is_separate(self):
+        p=w.period(self.cfg,now=datetime(2026,12,18,22,37,tzinfo=timezone.utc),current_week=True)
+        with closing(sqlite3.connect(self.db)) as c, c:
+            c.execute("INSERT INTO stat_hourly VALUES (?,?,?,?,?,?,?)",(1,p["b"]-3600,10,0,20,10,40))
+            c.execute("INSERT INTO stat_hourly VALUES (?,?,?,?,?,?,?)",(1,p["b"],0,999,20,10,40))
+        args=Namespace(config=str(self.cfg_path),week_start=None,current_week=True,no_email=False,resend=False)
+        original_period=w.period
+        def fixed_period(cfg,start=None,now=None,current_week=False):
+            return p if current_week else original_period(cfg,start,now)
+        with patch.object(w,"period",side_effect=fixed_period), patch.object(w,"send_email") as smtp:
+            w.run(args)
+            sent=smtp.call_args.args
+            self.assertIn("Week to date:",sent[5])
+            self.assertIn("2026-12-18 17:00 EST",sent[5])
+            monitor=next(r for r in sent[2] if r["key"]=="monitor:1")
+            self.assertEqual(monitor["down_checks"],100)  # Seeded Sunday bucket only.
+            self.assertIsNone(monitor["change_pp"])
+            self.assertIn("Week to date",monitor["comparison_basis"])
+            w.run(args)
+            smtp.assert_called_once()
+        self.assertTrue((self.out/"week_to_date_2026-12-13.sent").exists())
+        self.assertFalse((self.out/"weekly_2026-12-13.sent").exists())
+        self.assertFalse((self.out/"history.csv").exists())
+        with patch.object(w,"send_email"):
+            args.current_week=False
+            args.week_start="2026-12-13"
+            future=datetime(2026,12,21,tzinfo=timezone.utc)
+            with patch.object(w,"period",side_effect=lambda cfg,start=None,**kw: original_period(cfg,start,now=future,**kw)):
+                w.run(args)
+        self.assertTrue((self.out/"weekly_2026-12-13.sent").exists())
+        self.assertTrue((self.out/"history.csv").exists())
     def test_check_weighted_and_tag_values(self):
         self.cfg.update(composite_method="check_weighted",tag_grouping="name_value")
         rows,_=self.rows()
@@ -230,6 +273,50 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(attachments[0].get_payload(decode=True),(self.out/"weekly_2026-12-06.csv").read_bytes())
         for kind in ("html", "plain"):
             self.assertIn("See attached CSV",message.get_body(preferencelist=(kind,)).get_content())
+
+    def test_smtp_test_email_without_database_or_reports(self):
+        cfg=json.loads(self.cfg_path.read_text())
+        cfg.update(attach_csv=True,smtp={"host":"smtp.example.test","from":"uptime@example.test",
+                   "to":["it@example.test"],"tls":"starttls","username":"reporter",
+                   "password_file":str(self.root/"smtp-password")})
+        (self.root/"smtp-password").write_text("test-password\n")
+        self.cfg_path.write_text(json.dumps(cfg))
+        self.db.unlink()
+        args=Namespace(config=str(self.cfg_path),test_email=True,week_start=None,
+                       current_week=False,no_email=False,resend=False)
+        with patch.object(w.smtplib,"SMTP") as factory, patch.object(w,"read_source") as source:
+            server=factory.return_value
+            server.send_message.return_value={}
+            w.run(args)
+            msg=server.send_message.call_args.args[0]
+            self.assertEqual(msg["Subject"],"Weekly Uptime Report | SMTP test")
+            self.assertEqual(msg["To"],"it@example.test")
+            self.assertEqual(msg["From"],"uptime@example.test")
+            self.assertIn("SMTP test email",msg.get_content())
+            self.assertEqual(list(msg.iter_attachments()),[])
+            server.starttls.assert_called_once()
+            server.login.assert_called_once_with("reporter","test-password")
+            source.assert_not_called()
+            w.run(args)
+            self.assertEqual(server.send_message.call_count,2)
+        self.assertFalse(self.out.exists())
+
+    def test_smtp_test_refusal_and_conflicting_options(self):
+        cfg=dict(self.cfg,smtp={"host":"smtp.example.test","from":"uptime@example.test",
+                               "to":["it@example.test"],"tls":"ssl"})
+        with patch.object(w.smtplib,"SMTP_SSL") as factory:
+            factory.return_value.send_message.return_value={"it@example.test":(550,b"Rejected")}
+            with self.assertRaisesRegex(RuntimeError,"SMTP refused 1"):
+                w.send_test_email(cfg)
+        for option,value in (("no_email",True),("resend",True),("current_week",True),
+                             ("week_start","2026-12-06")):
+            args=Namespace(config=str(self.cfg_path),test_email=True,week_start=None,
+                           current_week=False,no_email=False,resend=False)
+            setattr(args,option,value)
+            with self.subTest(option=option), patch.object(w,"send_test_email") as smtp:
+                with self.assertRaisesRegex(ValueError,"cannot be combined"):
+                    w.run(args)
+                smtp.assert_not_called()
 
     def test_attach_csv_flag_validation(self):
         base=json.loads(self.cfg_path.read_text())

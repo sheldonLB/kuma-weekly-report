@@ -82,23 +82,29 @@ def load_config(path):
         raise ValueError("attach_csv must be a boolean")
     return cfg
 
-def period(cfg, start=None, now=None):
+def period(cfg, start=None, now=None, current_week=False):
     tz = ZoneInfo(cfg["timezone"])
     current = (now or datetime.now(timezone.utc)).astimezone(tz)
     if start is None:
         sunday = current.date() - timedelta(days=(current.weekday() + 1) % 7)
-        start = sunday - timedelta(days=7)
+        start = sunday if current_week else sunday - timedelta(days=7)
     if start.weekday() != 6:
         raise ValueError("--week-start must be a Sunday (YYYY-MM-DD)")
     end = start + timedelta(days=7)
     s = datetime.combine(start, time.min, tz)
     e = datetime.combine(end, time.min, tz)
-    if e > current:
+    if e > current and not current_week:
         raise ValueError("Reporting week has not ended")
     a, b = int(s.timestamp()), int(e.timestamp())
     if a % 3600 or b % 3600:
         raise ValueError("Timezone boundaries must align to UTC hours for stat_hourly")
+    if current_week:
+        b = int(current.timestamp()) // 3600 * 3600
+        if b <= a:
+            raise ValueError("No completed hourly buckets in the current week yet")
+        end = datetime.fromtimestamp(b-1, tz).date() + timedelta(days=1)
     return {"start": start, "end": end, "a": a, "b": b, "hours": (b-a)//3600,
+            "current_week": current_week,
             "timezone": cfg["timezone"]}
 
 def connect_readonly(path):
@@ -329,6 +335,9 @@ def render(cfg,p,rows):
     monitors = [r for r in rows if r["scope"]=="monitor"]
     tags = [r for r in rows if r["scope"]=="tag"]
     range_text = f"{p['start'].strftime('%b %d, %Y')} – {(p['end']-timedelta(days=1)).strftime('%b %d, %Y')}"
+    if p.get("current_week"):
+        cutoff = datetime.fromtimestamp(p["b"], ZoneInfo(p["timezone"]))
+        range_text = f"Week to date: {p['start'].isoformat()} through {cutoff:%Y-%m-%d %H:%M %Z} (exclusive)"
     target = fmt(cfg["target_pct"],"%")
     method = "Equal-weight average of available monitor uptime percentages" if cfg["composite_method"]=="equal_monitor" else "Total up checks divided by total recorded checks"
     title = cfg["title"]
@@ -397,6 +406,25 @@ def render(cfg,p,rows):
     return html_body,"\n".join(plain),range_text
 
 def send_email(cfg,p,rows,body,plain,range_text,attachment):
+    msg=EmailMessage()
+    msg["Subject"]=f"{cfg['title']} | {range_text} | {fmt(rows[0]['uptime_pct'],'%')}"
+    msg.set_content(plain)
+    msg.add_alternative(body,subtype="html")
+    if cfg["attach_csv"]:
+        msg.add_attachment(attachment.read_bytes(),maintype="text",subtype="csv",filename=attachment.name)
+    send_message(cfg,msg)
+
+
+def send_test_email(cfg):
+    msg=EmailMessage()
+    msg["Subject"]=f"{cfg['title']} | SMTP test"
+    msg.set_content("This is an SMTP test email from Kuma Weekly Report.\n"
+                    "Receiving this message confirms delivery to this mailbox.\n"
+                    "No uptime report was generated.\n")
+    send_message(cfg,msg)
+
+
+def send_message(cfg,msg):
     smtp = cfg["smtp"]
     host = smtp.get("host")
     sender = smtp.get("from")
@@ -417,14 +445,8 @@ def send_email(cfg,p,rows,body,plain,range_text,attachment):
             password=os.environ.get("KUMA_SMTP_PASSWORD")
         if not password:
             raise ValueError("SMTP username set, but no password file or KUMA_SMTP_PASSWORD")
-    msg=EmailMessage()
     msg["From"]=sender
     msg["To"]=", ".join(recipients)
-    msg["Subject"]=f"{cfg['title']} | {range_text} | {fmt(rows[0]['uptime_pct'],'%')}"
-    msg.set_content(plain)
-    msg.add_alternative(body,subtype="html")
-    if cfg["attach_csv"]:
-        msg.add_attachment(attachment.read_bytes(),maintype="text",subtype="csv",filename=attachment.name)
     port=int(smtp.get("port",465 if tls=="ssl" else 587 if tls=="starttls" else 25))
     ctx=ssl.create_default_context()
     if tls=="ssl":
@@ -439,23 +461,33 @@ def send_email(cfg,p,rows,body,plain,range_text,attachment):
         if username: server.login(username,password)
         refused=server.send_message(msg)
         if refused:
-            raise RuntimeError(f"SMTP refused {len(refused)} recipient(s); some recipients may have received the report")
-    LOG.info("SMTP accepted report for %d recipient(s)",len(recipients))
+            raise RuntimeError(f"SMTP refused {len(refused)} recipient(s); some recipients may have received the message")
+    LOG.info("SMTP accepted message for %d recipient(s); check recipient inboxes to confirm delivery",len(recipients))
 
 def run(args):
     cfg=load_config(args.config)
-    p=period(cfg, date.fromisoformat(args.week_start) if args.week_start else None)
+    if getattr(args,"test_email",False):
+        if args.no_email or args.resend or args.week_start or getattr(args,"current_week",False):
+            raise ValueError("--test-email cannot be combined with report options")
+        send_test_email(cfg)
+        return
+    current_week=getattr(args,"current_week",False)
+    if current_week and args.week_start:
+        raise ValueError("--current-week cannot be combined with --week-start")
+    p=period(cfg, date.fromisoformat(args.week_start) if args.week_start else None,
+             current_week=current_week)
     prior=period(cfg,p["start"]-timedelta(days=7))
     folder=Path(cfg["output_dir"])
     folder.mkdir(parents=True,exist_ok=True)
     with (folder/".report.lock").open("a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         date_key=p["start"].isoformat()
-        marker=folder/f"weekly_{date_key}.sent"
+        prefix="week_to_date" if current_week else "weekly"
+        marker=folder/f"{prefix}_{date_key}.sent"
         if marker.exists() and not args.resend:
             LOG.info("Report already sent; preserving saved snapshot. Use --resend to deliberately regenerate/send again.")
             return
-        prior_rows=read_previous(folder,prior)
+        prior_rows={} if current_week else read_previous(folder,prior)
         monitors, stats=read_source(cfg,[p] if prior_rows is not None else [prior,p])
         rows=make_rows(cfg,p,monitors,stats[p["start"]])
         if prior_rows is None:
@@ -465,15 +497,21 @@ def run(args):
         else:
             basis="Saved prior report"
         compare(rows,prior_rows,basis)
+        if current_week:
+            for row in rows:
+                row["comparison_basis"]="Week to date; delta withheld"
         body,plain,range_text=render(cfg,p,rows)
-        path=folder/f"weekly_{date_key}.csv"
-        preview=folder/f"weekly_{date_key}.html"
+        path=folder/f"{prefix}_{date_key}.csv"
+        preview=folder/f"{prefix}_{date_key}.html"
         if not rows[0]["monitors_with_data"]:
             LOG.warning("No recorded checks in reporting week; report will display N/A, not 100%%")
         atomic_write(path,csv_bytes(rows))
         atomic_write(preview,body.encode("utf-8"))
-        rebuild_history(folder)
-        LOG.info("Saved %s, HTML preview and cumulative history.csv (%d monitor rows)",path,len([r for r in rows if r["scope"]=="monitor"]))
+        if not current_week:
+            rebuild_history(folder)
+        LOG.info("Saved %s and HTML preview%s (%d monitor rows)",path,
+                 "" if current_week else " and cumulative history.csv",
+                 len([r for r in rows if r["scope"]=="monitor"]))
         if not args.no_email:
             send_email(cfg,p,rows,body,plain,range_text,path)
             atomic_write(marker,datetime.now(timezone.utc).isoformat().encode("utf-8"))
@@ -483,7 +521,9 @@ def main():
     os.umask(0o077)
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config",default="/etc/kuma-weekly/config.json")
+    parser.add_argument("--test-email",action="store_true",help="Send an SMTP test email to configured recipients without generating a report")
     parser.add_argument("--week-start",help="Completed Sunday YYYY-MM-DD; default previous calendar week")
+    parser.add_argument("--current-week",action="store_true",help="Report this week through the last completed hour, with separate files and send marker")
     parser.add_argument("--no-email",action="store_true",help="Generate files without sending email")
     parser.add_argument("--resend",action="store_true",help="Explicitly send an already-sent week again")
     args=parser.parse_args()
