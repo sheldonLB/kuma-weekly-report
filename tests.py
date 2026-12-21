@@ -261,6 +261,82 @@ class ReportTests(unittest.TestCase):
         with closing(w.connect_readonly(self.db)) as conn:
             self.assertAlmostEqual(w.read_outage_minutes(conn,1,p),4)
 
+    def test_uptime_method_validation(self):
+        self.assertEqual(self.cfg["uptime_method"],"check_ratio")
+        base=json.loads(self.cfg_path.read_text())
+        self.cfg_path.write_text(json.dumps(dict(base,uptime_method="heartbeat_time")))
+        self.assertEqual(w.load_config(self.cfg_path)["uptime_method"],"heartbeat_time")
+        for value in ("time",None,1):
+            with self.subTest(value=value):
+                self.cfg_path.write_text(json.dumps(dict(base,uptime_method=value)))
+                with self.assertRaisesRegex(ValueError,"uptime_method"):
+                    w.load_config(self.cfg_path)
+
+    def test_heartbeat_time_seconds_gap_cap_and_open_end(self):
+        p=dict(self.p,b=self.p["a"]+600)
+        def stamp(offset):
+            return datetime.fromtimestamp(p["a"]+offset,timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000")
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.executescript("CREATE TABLE heartbeat(monitor_id INTEGER,time TEXT,status INTEGER);")
+            conn.executemany("INSERT INTO heartbeat VALUES (1,?,?)",
+                             [(stamp(offset),status) for offset,status in
+                              ((-60,0),(120,1),(300,2),(360,3),(420,0),(660,1))])
+        with closing(w.connect_readonly(self.db)) as conn:
+            self.assertEqual(w.read_heartbeat_time(conn,1,p),
+                             dict(down=300,up=180,pending=60,maintenance=60,retained=True))
+            # Each status holds at most 100 s; the rest is unobserved.
+            self.assertEqual(w.read_heartbeat_time(conn,1,p,gap=100),
+                             dict(down=140,up=100,pending=60,maintenance=60,retained=True))
+            # No heartbeat after the period end is needed.
+            later=w.read_heartbeat_time(conn,1,dict(p,b=p["a"]+800))
+            self.assertEqual(later["up"],180+140)
+            self.assertFalse(w.read_heartbeat_time(conn,1,dict(p,a=p["a"]-120))["retained"])
+            self.assertIsNone(w.read_heartbeat_time(conn,2,p))
+        self.assertEqual(w.max_gap({"interval":60,"retry_interval":20}),180)
+        self.assertIsNone(w.max_gap({"interval":None,"retry_interval":0}))
+
+    def test_heartbeat_time_rows_exclude_pending(self):
+        self.cfg["uptime_method"]="heartbeat_time"
+        def stamp(ts):
+            return datetime.fromtimestamp(ts,timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000")
+        a=self.p["a"]
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.executescript("CREATE TABLE heartbeat(monitor_id INTEGER,time TEXT,status INTEGER);")
+            conn.executemany("INSERT INTO heartbeat VALUES (1,?,?)",
+                             [(stamp(self.prior["a"]-60),1),(stamp(a+3600),2),
+                              (stamp(a+7200),0),(stamp(a+10800),1)])
+        rows,prev=self.rows()
+        index={r["key"]:r for r in rows}
+        monitor=index["monitor:1"]
+        self.assertAlmostEqual(monitor["uptime_pct"],100*166/167)
+        self.assertAlmostEqual(monitor["outage_minutes"],60)
+        self.assertEqual(monitor["quality"],"OK")
+        self.assertEqual(monitor["composite_method"],"heartbeat_time")
+        self.assertEqual(index["monitor:2"]["quality"],"NO DATA")  # No heartbeats.
+        self.assertEqual(index["tag:1"]["composite_method"],"equal_monitor+heartbeat_time")
+        self.assertIn("equal_tag:equal_monitor+heartbeat_time:",rows[0]["composite_method"])
+        w.compare(rows,{r["key"]:r for r in prev},"Reconstructed using current tags")
+        self.assertAlmostEqual(monitor["change_pp"],100*166/167-100)
+        self.assertIn(w.HEARTBEAT_TIME_NOTE,w.render(self.cfg,self.p,rows)[1])
+        # Saved check_ratio reports are never compared with heartbeat_time rows.
+        self.cfg["uptime_method"]="check_ratio"
+        old,_=self.rows()
+        w.compare(rows,{r["key"]:r for r in old},"Saved prior report")
+        self.assertEqual(monitor["comparison_basis"],"Membership/method changed")
+        self.assertEqual(index["tag:1"]["comparison_basis"],"Membership/method changed")
+        # With a 60 s interval, sparse heartbeats leave most of the week unobserved.
+        self.cfg["uptime_method"]="heartbeat_time"
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("ALTER TABLE monitor ADD COLUMN interval INTEGER")
+            conn.execute("UPDATE monitor SET interval=60")
+        rows,_=self.rows()
+        self.assertEqual(next(r for r in rows if r["key"]=="monitor:1")["quality"],"PARTIAL")
+
+    def test_heartbeat_time_requires_heartbeat_table(self):
+        self.cfg["uptime_method"]="heartbeat_time"
+        with self.assertRaisesRegex(ValueError,"heartbeat"):
+            self.rows()
+
     def test_outage_totals_count_multitag_monitors_once_overall(self):
         monitors,stats=w.read_source(self.cfg,[self.p])
         for mid,m in monitors.items():

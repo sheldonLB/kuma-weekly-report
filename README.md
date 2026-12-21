@@ -25,6 +25,27 @@ Tag totals sum monitor-minutes; overlapping outages on different monitors add to
 The overall duration counts each monitor once, regardless of tags. Incomplete totals
 are N/A. Outage minutes appear in the email; the existing CSV schema is preserved.
 
+### Uptime methods
+
+`uptime_method` selects how uptime is calculated:
+
+- `check_ratio` (default): up checks ÷ (up + down checks) from Kuma's hourly
+  statistics. Kuma's counters do not separate PENDING from DOWN. Outage minutes are
+  calculated as described above.
+- `heartbeat_time`: UP seconds ÷ (UP + DOWN seconds) from heartbeat intervals.
+  PENDING (retry) and MAINTENANCE time count toward neither, so a failure that
+  recovers within its retries does not reduce uptime. Each heartbeat's status lasts
+  until the next heartbeat, for at most 3 × the monitor's longer of interval and
+  retry interval. Longer silences (Kuma stopped, monitor paused) are unobserved,
+  and a row whose observed time is below `min_hour_bucket_coverage_pct` is PARTIAL.
+  Outage minutes count DOWN time only, under the same rules, and are N/A without a
+  heartbeat at or before the period start. With `check_weighted`, tag composites
+  weight by seconds instead of checks. The email notes the method.
+
+Numbers from the two methods are never compared: after switching, WoW shows
+`Membership/method changed` until a saved week from the same method exists.
+Expect `heartbeat_time` to differ slightly from Kuma's dashboard percentages.
+
 `Avg ms` weights stored hourly ping means by successful checks, matching Kuma's
 aggregation. It was previously labeled an estimate because it uses aggregates,
 which can have rounding, instead of individual response samples.
@@ -203,6 +224,7 @@ All settings are in `/etc/kuma-weekly/config.json`, initially copied from [confi
 | target_pct | Default 99.90%. |
 | min_hour_bucket_coverage_pct | Default 100. Rows with missing hourly buckets are flagged PARTIAL and have no WoW delta. SLA status still compares recorded uptime with the target. Can be lowered deliberately if appropriate for long-interval monitoring. |
 | composite_method | Within each tag: `equal_monitor` (default) or `check_weighted`. Overall uptime always weights tag composites equally. |
+| uptime_method | `check_ratio` (default): Kuma's hourly up/down check counts. `heartbeat_time`: time-weighted from heartbeats, excluding PENDING and maintenance time; see [Uptime methods](#uptime-methods). |
 | tag_grouping | `name` groups by Kuma tag definition; `name_value` splits each tag into its assigned values. |
 | include_inactive_with_data | true: include monitors currently inactive if they recorded checks in the requested week. False: active monitors only. |
 | smtp.host, port | Your relay hostname/IP and TCP port. |

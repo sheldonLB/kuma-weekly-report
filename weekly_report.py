@@ -54,6 +54,9 @@ def load_config(path):
     cfg.setdefault("composite_method", "equal_monitor")
     if cfg["composite_method"] not in ("equal_monitor", "check_weighted"):
         raise ValueError("composite_method must be equal_monitor or check_weighted")
+    cfg.setdefault("uptime_method", "check_ratio")
+    if cfg["uptime_method"] not in ("check_ratio", "heartbeat_time"):
+        raise ValueError("uptime_method must be check_ratio or heartbeat_time")
     cfg.setdefault("tag_grouping", "name")
     if cfg["tag_grouping"] not in ("name", "name_value"):
         raise ValueError("tag_grouping must be name or name_value")
@@ -146,8 +149,14 @@ def read_source(cfg, periods):
     with closing(connect_readonly(cfg["database"])) as conn:
         conn.execute("BEGIN")
         stat_cols, mt_cols = check_schema(conn)
+        heartbeat_time = cfg["uptime_method"] == "heartbeat_time"
+        if heartbeat_time and not {"monitor_id", "time", "status"}.issubset(columns(conn, "heartbeat")):
+            raise ValueError("uptime_method heartbeat_time requires the Kuma heartbeat table")
+        mon_cols = columns(conn, "monitor")
+        intervals = ", ".join(f'"{c}" AS {c}' if c in mon_cols else f"NULL AS {c}"
+                              for c in ("interval", "retry_interval"))
         monitors = {r["id"]: dict(r) for r in conn.execute(
-            "SELECT id, name, type, active FROM monitor WHERE type <> 'group'")}
+            f"SELECT id, name, type, active, {intervals} FROM monitor WHERE type <> 'group'")}
         tags = defaultdict(list)
         value = "mt.value" if "value" in mt_cols else "NULL"
         for r in conn.execute(f"""SELECT mt.monitor_id, t.id, t.name, {value} AS value
@@ -179,9 +188,53 @@ def read_source(cfg, periods):
                     stats[mid].append(dict(r))
             result[p["start"]] = stats
             for mid, monitor in monitors.items():
-                monitor.setdefault("outage_minutes", {})[p["start"]] = read_outage_minutes(conn, mid, p)
+                if heartbeat_time:
+                    hb = read_heartbeat_time(conn, mid, p, max_gap(monitor))
+                    monitor.setdefault("heartbeat", {})[p["start"]] = hb
+                    outage = hb["down"] / 60 if hb and hb["retained"] else None
+                else:
+                    outage = read_outage_minutes(conn, mid, p)
+                monitor.setdefault("outage_minutes", {})[p["start"]] = outage
         conn.rollback()
     return monitors, result
+
+
+GAP_FACTOR = 3
+
+def max_gap(monitor):
+    """Longest a heartbeat's status is trusted to hold: GAP_FACTOR check intervals."""
+    seconds = [v for v in (monitor.get("interval"), monitor.get("retry_interval"))
+               if isinstance(v, (int, float)) and v > 0]
+    return GAP_FACTOR * max(seconds) if seconds else None
+
+
+def read_heartbeat_time(conn, monitor_id, p, gap=None):
+    """Seconds spent in each status during the period, from heartbeat intervals.
+
+    A heartbeat's status holds until the next heartbeat, but for at most `gap`
+    seconds; longer silences (Kuma stopped, monitor paused) count as unobserved.
+    `retained` is True when a heartbeat at or before the period start exists.
+    """
+    def stamp(ts):
+        return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000000")
+    def timestamp(value):
+        return datetime.fromisoformat(value).replace(tzinfo=timezone.utc).timestamp()
+    start, end = stamp(p["a"]), stamp(p["b"])
+    previous = conn.execute("""SELECT time, status FROM heartbeat
+        WHERE monitor_id=? AND time<=? ORDER BY time DESC LIMIT 1""", (monitor_id, start)).fetchone()
+    beats = ([previous] if previous else []) + conn.execute("""SELECT time, status FROM heartbeat
+        WHERE monitor_id=? AND time>? AND time<? ORDER BY time""", (monitor_id, start, end)).fetchall()
+    if not beats:
+        return None
+    totals = {0: 0.0, 1: 0.0, 2: 0.0, 3: 0.0}
+    times = [timestamp(b["time"]) for b in beats] + [p["b"]]
+    for beat, t, following in zip(beats, times, times[1:]):
+        if beat["status"] not in totals:
+            return None
+        stop = min(following, t + gap) if gap else following
+        totals[beat["status"]] += max(0.0, min(stop, p["b"]) - max(t, p["a"]))
+    return dict(down=totals[0], up=totals[1], pending=totals[2], maintenance=totals[3],
+                retained=previous is not None)
 
 
 def read_outage_minutes(conn, monitor_id, p):
@@ -220,7 +273,26 @@ def percent(num, denom):
 def number(x):
     return float(x) if x is not None and math.isfinite(float(x)) and float(x) >= 0 else None
 
-def monitor_row(m, records, p):
+def method_label(cfg):
+    """Composite method signature; distinct per uptime method so WoW deltas never mix them."""
+    suffix = "" if cfg["uptime_method"] == "check_ratio" else "+" + cfg["uptime_method"]
+    return cfg["composite_method"] + suffix
+
+def monitor_row(m, records, p, cfg):
+    row = check_ratio_row(m, records, p)
+    if cfg["uptime_method"] == "heartbeat_time":
+        # PENDING and MAINTENANCE time is observed but excluded from uptime.
+        hb = m.get("heartbeat", {}).get(p["start"]) or dict(up=0.0, down=0.0, pending=0.0, maintenance=0.0)
+        observed = hb["up"] + hb["down"] + hb["pending"] + hb["maintenance"]
+        row.update(uptime_pct=percent(hb["up"], hb["up"] + hb["down"]),
+                   monitors_with_data=int(bool(hb["up"] + hb["down"])),
+                   up_seconds=hb["up"], down_seconds=hb["down"],
+                   observed_seconds=observed, expected_seconds=p["b"] - p["a"],
+                   heartbeat_coverage_pct=percent(observed, p["b"] - p["a"]),
+                   composite_method="heartbeat_time")
+    return row
+
+def check_ratio_row(m, records, p):
     up, down = sum(r["up"] for r in records), sum(r["down"] for r in records)
     # Combine native hourly ping means weighted by successful native checks.
     ping = [(number(r["ping"]),r["up"]) for r in records if r["up"]>0 and r["ping"] is not None]
@@ -244,13 +316,22 @@ def composite(rows, scope, key, name, cfg):
     scores = [r["uptime_pct"] for r in rows if r["uptime_pct"] is not None]
     hours = sum(r["hours_with_data"] for r in rows)
     expected = sum(r["expected_monitor_hours"] for r in rows)
-    score = (sum(scores)/len(scores) if scores else None) if cfg["composite_method"] == "equal_monitor" else percent(u,u+d)
+    extra = {}
+    if cfg["uptime_method"] == "heartbeat_time":
+        us, ds = sum(r["up_seconds"] for r in rows), sum(r["down_seconds"] for r in rows)
+        weighted = percent(us, us+ds)
+        extra["heartbeat_coverage_pct"] = percent(sum(r["observed_seconds"] for r in rows),
+                                                  sum(r["expected_seconds"] for r in rows))
+    else:
+        weighted = percent(u,u+d)
+    score = (sum(scores)/len(scores) if scores else None) if cfg["composite_method"] == "equal_monitor" else weighted
     return dict(scope=scope,key=key,name=name,monitor_count=len(rows),monitors_with_data=len(scores),
                 uptime_pct=score, up_checks=u,down_checks=d,total_checks=u+d,hours_with_data=hours,
                 expected_monitor_hours=expected,hour_bucket_coverage_pct=percent(hours,expected),
                 outage_minutes=(sum(r["outage_minutes"] for r in rows)
                                 if rows and all(r["outage_minutes"] is not None for r in rows) else None),
-                composite_method=cfg["composite_method"],members=tuple(sorted(r["monitor_id"] for r in rows)))
+                composite_method=method_label(cfg),members=tuple(sorted(r["monitor_id"] for r in rows)),
+                **extra)
 
 def make_rows(cfg, p, monitors, stats):
     individual, tagged, tag_names = [], defaultdict(list), {}
@@ -258,7 +339,7 @@ def make_rows(cfg, p, monitors, stats):
         records = stats.get(mid, [])
         if not m["active"] and (not cfg["include_inactive_with_data"] or not records):
             continue
-        row = monitor_row(m, records, p)
+        row = monitor_row(m, records, p, cfg)
         individual.append(row)
         groups = {}
         for tid,name,value in m["tags"]:
@@ -277,11 +358,14 @@ def make_rows(cfg, p, monitors, stats):
     tag_scores = [r["uptime_pct"] for r in groups if r["uptime_pct"] is not None]
     overall["uptime_pct"] = sum(tag_scores)/len(tag_scores) if tag_scores else None
     # Include tag membership in the method signature to withhold incomparable deltas.
-    overall["composite_method"] = "equal_tag:" + cfg["composite_method"] + ":" + json.dumps(
+    overall["composite_method"] = "equal_tag:" + method_label(cfg) + ":" + json.dumps(
         sorted((r["key"],r["members"]) for r in groups), separators=(",", ":"))
     output = [overall] + sorted(groups,key=lambda r:r["name"].casefold()) + sorted(individual,key=lambda r:str(r["name"]).casefold())
     for r in output:
         coverage = r["hour_bucket_coverage_pct"]
+        if "heartbeat_coverage_pct" in r:
+            hb = r["heartbeat_coverage_pct"]
+            coverage = None if coverage is None or hb is None else min(coverage, hb)
         if r["uptime_pct"] is None:
             r["quality"],r["target_status"] = "NO DATA","N/A"
         elif r["monitors_with_data"] != r["monitor_count"] or coverage is None or coverage < cfg["min_hour_bucket_coverage_pct"]:
@@ -377,6 +461,9 @@ def rebuild_history(folder):
     writer.writerows(all_rows)
     atomic_write(folder/"history.csv",out.getvalue().encode("utf-8-sig"))
 
+HEARTBEAT_TIME_NOTE = ("Uptime and outage minutes are time-weighted from heartbeats; "
+                       "PENDING and maintenance time are excluded.")
+
 def fmt(v, suffix="",digits=2):
     return "N/A" if v is None else f"{v:,.{digits}f}{suffix}"
 
@@ -424,6 +511,9 @@ def render(cfg,p,rows):
     warning = (f'<p style="background:#fff4d8;padding:12px;color:#795500"><strong>Data quality:</strong> {partial} monitor(s) have partial or missing data. Scores are based on recorded checks only.</p>' if partial else "")
     if any(r["outage_minutes"] is None for r in monitors):
         warning += '<p>Outage minutes are N/A where retained heartbeat history does not cover the reporting period.</p>'
+    method_note = (HEARTBEAT_TIME_NOTE if cfg["uptime_method"] == "heartbeat_time" else "")
+    if method_note:
+        warning += f'<p>{esc(method_note)}</p>'
     if not overall["monitors_with_data"]:
         warning += '<p style="background:#fff4d8;padding:12px;color:#795500"><strong>No recorded monitoring data.</strong> Verify monitor history retention, database path, and reporting period.</p>'
     delta=overall["change_pp"]
@@ -454,6 +544,8 @@ def render(cfg,p,rows):
         plain.append("")
     if any(r["outage_minutes"] is None for r in monitors):
         plain.append("Outage minutes are N/A where retained heartbeat history does not cover the reporting period.")
+    if method_note:
+        plain.append(method_note)
     if cfg["kuma_url"]:
         plain.append("Login to Uptime Kuma: " + cfg["kuma_url"])
     if csv_note:
