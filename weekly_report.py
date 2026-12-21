@@ -59,6 +59,15 @@ def load_config(path):
         raise ValueError("tag_grouping must be name or name_value")
     cfg.setdefault("include_inactive_with_data", True)
     cfg.setdefault("title", "Weekly Uptime Report")
+    cfg.setdefault("kuma_url", "")
+    if not isinstance(cfg["kuma_url"], str):
+        raise ValueError("kuma_url must be an HTTP or HTTPS URL")
+    if cfg["kuma_url"]:
+        link = urlsplit(cfg["kuma_url"])
+        if (link.scheme not in ("http", "https") or not link.hostname
+                or link.username is not None or link.password is not None
+                or any(c.isspace() for c in cfg["kuma_url"])):
+            raise ValueError("kuma_url must be an absolute HTTP or HTTPS URL without credentials or whitespace")
     if not isinstance(cfg["title"], str) or not cfg["title"].strip() or any(c in cfg["title"] for c in "\r\n"):
         raise ValueError("title must be non-empty text without line breaks")
     branding = cfg.setdefault("branding", {})
@@ -132,7 +141,7 @@ def check_schema(conn):
     return columns(conn, "stat_hourly"), columns(conn, "monitor_tag")
 
 def read_source(cfg, periods):
-    """Read only metadata and fixed hourly aggregates in a short consistent snapshot."""
+    """Read metadata, hourly aggregates, and heartbeat intervals in one snapshot."""
     result = {}
     with closing(connect_readonly(cfg["database"])) as conn:
         conn.execute("BEGIN")
@@ -169,8 +178,41 @@ def read_source(cfg, periods):
                 if r["up"] + r["down"] > 0:
                     stats[mid].append(dict(r))
             result[p["start"]] = stats
+            for mid, monitor in monitors.items():
+                monitor.setdefault("outage_minutes", {})[p["start"]] = read_outage_minutes(conn, mid, p)
         conn.rollback()
     return monitors, result
+
+
+def read_outage_minutes(conn, monitor_id, p):
+    """Sum observed DOWN/PENDING intervals; never extrapolate missing history.
+
+    A heartbeat's status holds until the next heartbeat. Maintenance is excluded.
+    Require a heartbeat on either side of the period to establish full retention.
+    """
+    if not {"monitor_id", "time", "status"}.issubset(columns(conn, "heartbeat")):
+        return None
+    start = datetime.fromtimestamp(p["a"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000000")
+    previous = conn.execute("""SELECT time, status FROM heartbeat
+        WHERE monitor_id=? AND time<=? ORDER BY time DESC LIMIT 1""", (monitor_id,start)).fetchone()
+    if previous is None:
+        return None
+    def timestamp(value):
+        return datetime.fromisoformat(value).replace(tzinfo=timezone.utc).timestamp()
+    last_time, last_status = timestamp(previous["time"]), previous["status"]
+    seconds = 0.0
+    following = conn.execute("""SELECT time, status FROM heartbeat
+        WHERE monitor_id=? AND time>? ORDER BY time""", (monitor_id,start))
+    for beat in following:
+        current = timestamp(beat["time"])
+        if last_status not in (0, 1, 2, 3):
+            return None
+        if last_status in (0, 2):
+            seconds += max(0, min(current,p["b"]) - max(last_time,p["a"]))
+        if current >= p["b"]:
+            return seconds / 60
+        last_time, last_status = current, beat["status"]
+    return None
 
 def percent(num, denom):
     return 100.0 * num / denom if denom else None
@@ -180,8 +222,7 @@ def number(x):
 
 def monitor_row(m, records, p):
     up, down = sum(r["up"] for r in records), sum(r["down"] for r in records)
-    # An estimated average of available native per-hour ping means,
-    # weighted by successful native checks; no raw samples are read.
+    # Combine native hourly ping means weighted by successful native checks.
     ping = [(number(r["ping"]),r["up"]) for r in records if r["up"]>0 and r["ping"] is not None]
     ping = [(v,n) for v,n in ping if v is not None]
     lows = [number(r["ping_min"]) for r in records if r["up"] > 0 and r["ping_min"] is not None]
@@ -195,6 +236,7 @@ def monitor_row(m, records, p):
                 expected_monitor_hours=p["hours"], hour_bucket_coverage_pct=percent(len(records),p["hours"]),
                 avg_response_ms_est=(sum(v*n for v,n in ping)/sum(n for _,n in ping)) if ping else None,
                 min_response_ms=min(lows) if lows else None, max_response_ms=max(highs) if highs else None,
+                outage_minutes=m.get("outage_minutes", {}).get(p["start"]),
                 composite_method="native_check_ratio", members=(m["id"],))
 
 def composite(rows, scope, key, name, cfg):
@@ -206,6 +248,8 @@ def composite(rows, scope, key, name, cfg):
     return dict(scope=scope,key=key,name=name,monitor_count=len(rows),monitors_with_data=len(scores),
                 uptime_pct=score, up_checks=u,down_checks=d,total_checks=u+d,hours_with_data=hours,
                 expected_monitor_hours=expected,hour_bucket_coverage_pct=percent(hours,expected),
+                outage_minutes=(sum(r["outage_minutes"] for r in rows)
+                                if rows and all(r["outage_minutes"] is not None for r in rows) else None),
                 composite_method=cfg["composite_method"],members=tuple(sorted(r["monitor_id"] for r in rows)))
 
 def make_rows(cfg, p, monitors, stats):
@@ -230,15 +274,22 @@ def make_rows(cfg, p, monitors, stats):
             tag_names[key] = name
     overall = composite(individual,"overall","overall","Overall",cfg)
     groups = [composite(rows,"tag",k,tag_names[k],cfg) for k,rows in tagged.items()]
+    tag_scores = [r["uptime_pct"] for r in groups if r["uptime_pct"] is not None]
+    overall["uptime_pct"] = sum(tag_scores)/len(tag_scores) if tag_scores else None
+    # Include tag membership in the method signature to withhold incomparable deltas.
+    overall["composite_method"] = "equal_tag:" + cfg["composite_method"] + ":" + json.dumps(
+        sorted((r["key"],r["members"]) for r in groups), separators=(",", ":"))
     output = [overall] + sorted(groups,key=lambda r:r["name"].casefold()) + sorted(individual,key=lambda r:str(r["name"]).casefold())
     for r in output:
         coverage = r["hour_bucket_coverage_pct"]
         if r["uptime_pct"] is None:
             r["quality"],r["target_status"] = "NO DATA","N/A"
         elif r["monitors_with_data"] != r["monitor_count"] or coverage is None or coverage < cfg["min_hour_bucket_coverage_pct"]:
-            r["quality"],r["target_status"] = "PARTIAL","Review data"
+            r["quality"] = "PARTIAL"
         else:
-            r["quality"],r["target_status"] = "OK", "Meets target" if r["uptime_pct"] >= cfg["target_pct"] else "Below target"
+            r["quality"] = "OK"
+        if r["uptime_pct"] is not None:
+            r["target_status"] = "Meets SLA" if r["uptime_pct"] >= cfg["target_pct"] else "Needs Review"
         r.update(week_start=p["start"].isoformat(),week_end=(p["end"]-timedelta(days=1)).isoformat(),
                  timezone=p["timezone"],start_utc=datetime.fromtimestamp(p["a"],timezone.utc).isoformat(),
                  end_utc_exclusive=datetime.fromtimestamp(p["b"],timezone.utc).isoformat(),
@@ -339,7 +390,6 @@ def render(cfg,p,rows):
         cutoff = datetime.fromtimestamp(p["b"], ZoneInfo(p["timezone"]))
         range_text = f"Week to date: {p['start'].isoformat()} through {cutoff:%Y-%m-%d %H:%M %Z} (exclusive)"
     target = fmt(cfg["target_pct"],"%")
-    method = "Equal-weight average of available monitor uptime percentages" if cfg["composite_method"]=="equal_monitor" else "Total up checks divided by total recorded checks"
     title = cfg["title"]
     branding = cfg["branding"]
     accent = branding["accent_color"]
@@ -348,10 +398,11 @@ def render(cfg,p,rows):
             if branding["logo_url"] else "")
     organization_html = f'<p style="color:{accent};font-weight:bold">{esc(organization)}</p>' if organization else ""
     footer_html = f'<p style="font-size:12px;color:#526076;white-space:pre-line">{esc(branding["footer"])}</p>' if branding["footer"] else ""
+    login_html = f'<p><a href="{esc(cfg["kuma_url"])}">Login to Uptime Kuma</a></p>' if cfg["kuma_url"] else ""
     def table(items, individual):
-        headers = ["Monitor" if individual else "Tag", "Uptime","WoW (pp)","Up checks","Down checks","Hour coverage","Status"]
+        headers = ["Monitor" if individual else "Tag", "Uptime","WoW","Outage minutes","Status"]
         if individual:
-            headers += ["Avg ms (est.)","Tags"]
+            headers += ["Avg ms","Tags"]
         else:
             headers.insert(1,"Monitors w/data")
         h = "".join(f'<th style="background:#edf2f7;padding:8px;text-align:left;border-bottom:1px solid #cbd5e1">{esc(x)}</th>' for x in headers)
@@ -359,46 +410,53 @@ def render(cfg,p,rows):
         for r in items:
             delta = r["change_pp"]
             status = r["target_status"]
-            color = "#087443" if status=="Meets target" else "#a12626" if status=="Below target" else "#795500"
-            vals = [r["name"] + (" (inactive now)" if individual and not r["active_now"] else ""),fmt(r["uptime_pct"],"%"),"N/A" if delta is None else f"{delta:+.2f}",f"{r['up_checks']:,}",f"{r['down_checks']:,}",fmt(r["hour_bucket_coverage_pct"],"%"),status]
+            color = "#087443" if status=="Meets SLA" else "#a12626" if status=="Needs Review" else "#795500"
+            vals = [r["name"] + (" (inactive now)" if individual and not r["active_now"] else ""),fmt(r["uptime_pct"],"%"),"N/A" if delta is None else f"{delta:+.2f}",fmt(r["outage_minutes"]),status]
             if individual: vals += [fmt(r["avg_response_ms_est"],"",1),r["tags"] or "Untagged"]
             else: vals.insert(1,f"{r['monitors_with_data']}/{r['monitor_count']}")
-            status_idx = 6 if individual else 7
+            status_idx = 4 if individual else 5
             cells = "".join(f'<td style="padding:8px;border-bottom:1px solid #e2e8f0;vertical-align:top;{"color:"+color+";font-weight:bold;" if i==status_idx else ""}">{esc(v)}</td>' for i,v in enumerate(vals))
             body.append("<tr>"+cells+"</tr>")
         return '<table width="100%" cellspacing="0" style="border-collapse:collapse;font-size:13px"><thead><tr>'+h+"</tr></thead><tbody>"+("".join(body) or f'<tr><td colspan="{len(headers)}">No monitors</td></tr>')+"</tbody></table>"
     partial=sum(r["quality"]!="OK" for r in monitors)
-    below=sum(r["target_status"]=="Below target" for r in monitors)
-    warning = (f'<p style="background:#fff4d8;padding:12px;color:#795500"><strong>Data quality:</strong> {partial} monitor(s) have partial or missing data. Scores are based on recorded checks only; review coverage.</p>' if partial else "")
+    below=sum(r["target_status"]=="Needs Review" for r in monitors)
+    warning = (f'<p style="background:#fff4d8;padding:12px;color:#795500"><strong>Data quality:</strong> {partial} monitor(s) have partial or missing data. Scores are based on recorded checks only.</p>' if partial else "")
+    if any(r["outage_minutes"] is None for r in monitors):
+        warning += '<p>Outage minutes are N/A where retained heartbeat history does not cover the reporting period.</p>'
     if not overall["monitors_with_data"]:
         warning += '<p style="background:#fff4d8;padding:12px;color:#795500"><strong>No recorded monitoring data.</strong> Verify monitor history retention, database path, and reporting period.</p>'
     delta=overall["change_pp"]
     summary = [
         ("Overall uptime",fmt(overall["uptime_pct"],"%")),
-        ("Week over week","N/A" if delta is None else f"{delta:+.2f} pp"),
+        ("Week over week","N/A" if delta is None else f"{delta:+.2f}"),
         ("Monitors with data",f"{overall['monitors_with_data']}/{overall['monitor_count']}"),
-        ("Below target",str(below)),
-        ("Down checks",f"{overall['down_checks']:,}"),
-        ("Hour coverage",fmt(overall["hour_bucket_coverage_pct"],"%")),
+        ("Needs Review",str(below)),
+        ("Outage minutes",fmt(overall["outage_minutes"])),
     ]
     cards="".join(f'<td style="padding:12px;background:#f1f5f9;border:3px solid white"><small>{esc(a)}</small><br><strong style="font-size:21px">{esc(b)}</strong></td>' for a,b in summary)
     html_body = f"""<!doctype html><html><head><meta charset="utf-8"><title>{esc(title)}</title></head>
 <body style="font-family:Arial,sans-serif;color:#172337;max-width:1100px;margin:20px auto;padding:10px">
-{logo}{organization_html}<h1 style="font-size:24px;margin-bottom:4px;color:{accent}">{esc(title)}</h1><p style="margin-top:0;color:#526076">{esc(range_text)} | {esc(p['timezone'])} | {p['hours']} calendar hours | Target {esc(target)}</p>
+{logo}{organization_html}<h1 style="font-size:24px;margin-bottom:4px;color:{accent}">{esc(title)}</h1><p style="margin-top:0;color:#526076">{esc(range_text)} | {esc(p['timezone'])} | Target {esc(target)}</p>
 <table width="100%" cellspacing="0"><tr>{cards}</tr></table>
 <p>Overall data quality: <strong>{esc(overall['quality'])}</strong> · Comparison: {esc(overall['comparison_basis'])}</p>{warning}
 <h2 style="color:{accent}">Composite uptime by tag</h2>{table(tags,False)}
 <h2 style="color:{accent}">Individual monitors</h2>{table(monitors,True)}
 {footer_html}
-<p style="font-size:12px;color:#526076">Source: native Uptime Kuma v2 hourly aggregates. Monitor uptime = up / (up + down). Composite: {esc(method)}. Tag membership and active flags reflect configuration at report generation. Multi-tag monitors appear in every applicable tag but only once overall. Hour coverage = hourly buckets with recorded checks / calendar hours; not wall-clock availability. No custom heartbeat, pending, maintenance, incident or downtime-duration calculation is performed. Average response time is an estimate from available hourly ping means. WoW = percentage-point change, withheld if membership, method or data quality prevents a comparable result.{csv_note}</p></body></html>"""
+{login_html}{f'<p>{esc(csv_note.strip())}</p>' if csv_note else ''}</body></html>"""
     plain = [title,range_text+" | "+p["timezone"],"","Overall uptime: "+fmt(overall["uptime_pct"],"%"),"Data quality: "+overall["quality"],"Target: "+target,""]
     for group,items in (("Composite uptime by tag",tags),("Individual monitors",monitors)):
         plain.append(group)
         for r in items:
             delta=r["change_pp"]
-            plain.append(f"{r['name']}: {fmt(r['uptime_pct'],'%')} | WoW {delta:+.2f} pp | {r['target_status']}" if delta is not None else f"{r['name']}: {fmt(r['uptime_pct'],'%')} | WoW N/A | {r['target_status']}")
+            wow = "N/A" if delta is None else f"{delta:+.2f}"
+            plain.append(f"{r['name']}: {fmt(r['uptime_pct'],'%')} | WoW {wow} | Outage minutes {fmt(r['outage_minutes'])} | {r['target_status']}")
         plain.append("")
-    plain.append("Native hourly check-based statistics; see report for coverage and methodology." + csv_note)
+    if any(r["outage_minutes"] is None for r in monitors):
+        plain.append("Outage minutes are N/A where retained heartbeat history does not cover the reporting period.")
+    if cfg["kuma_url"]:
+        plain.append("Login to Uptime Kuma: " + cfg["kuma_url"])
+    if csv_note:
+        plain.append(csv_note.strip())
     if organization:
         plain.insert(0, organization)
     if branding["footer"]:
@@ -407,7 +465,7 @@ def render(cfg,p,rows):
 
 def send_email(cfg,p,rows,body,plain,range_text,attachment):
     msg=EmailMessage()
-    msg["Subject"]=f"{cfg['title']} | {range_text} | {fmt(rows[0]['uptime_pct'],'%')}"
+    msg["Subject"]=f"{cfg['title']} | {range_text}"
     msg.set_content(plain)
     msg.add_alternative(body,subtype="html")
     if cfg["attach_csv"]:

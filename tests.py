@@ -155,7 +155,7 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(index["tag:2"]["uptime_pct"],95)
         self.assertEqual(index["overall"]["monitor_count"],4)
         self.assertEqual(index["overall"]["monitors_with_data"],3)
-        self.assertAlmostEqual(index["overall"]["uptime_pct"],80)
+        self.assertAlmostEqual(index["overall"]["uptime_pct"],245/3)
         w.compare(rows,{r["key"]:r for r in prev},"Reconstructed using current tags")
         self.assertAlmostEqual(index["monitor:2"]["change_pp"],10)
         self.assertAlmostEqual(index["tag:2"]["change_pp"],5)
@@ -212,6 +212,66 @@ class ReportTests(unittest.TestCase):
         index={r["key"]:r for r in rows}
         self.assertAlmostEqual(index['tag:2:""']["uptime_pct"],100*109/110)
         self.assertEqual(index['tag:2:"duplicate"']["monitor_count"],1)
+
+    def test_email_layout_sla_and_equal_tag_overall(self):
+        self.cfg.update(kuma_url='https://kuma.example.test/dashboard?a=1&b=2',target_pct=90)
+        rows,prev=self.rows()
+        index={r["key"]:r for r in rows}
+        self.assertEqual(index["monitor:2"]["target_status"],"Meets SLA")
+        self.assertEqual(index["monitor:5"]["target_status"],"Needs Review")
+        self.assertEqual(index["monitor:3"]["target_status"],"N/A")
+        tags=[r for r in rows if r["scope"]=="tag" and r["uptime_pct"] is not None]
+        self.assertAlmostEqual(rows[0]["uptime_pct"],sum(r["uptime_pct"] for r in tags)/len(tags))
+        w.compare(rows,{r["key"]:r for r in prev},"Saved prior report")
+        body,plain,range_text=w.render(self.cfg,self.p,rows)
+        for removed in ("calendar hours","Hour coverage","Up checks","Down checks","WoW (pp)","Source:","(est.)"):
+            self.assertNotIn(removed,body)
+            self.assertNotIn(removed,plain)
+        self.assertIn("Outage minutes",body)
+        self.assertIn("Avg ms",body)
+        self.assertIn('href="https://kuma.example.test/dashboard?a=1&amp;b=2">Login to Uptime Kuma</a>',body)
+        with patch.object(w,"send_message") as smtp:
+            w.send_email(self.cfg,self.p,rows,body,plain,range_text,None)
+            self.assertEqual(smtp.call_args.args[1]["Subject"],f"Weekly Uptime Report | {range_text}")
+        old=dict(rows[0],composite_method="equal_monitor",quality="OK")
+        rows[0]["quality"]="OK"
+        w.compare([rows[0]],{"overall":old},"Saved prior report")
+        self.assertEqual(rows[0]["comparison_basis"],"Membership/method changed")
+        self.assertIsNone(rows[0]["change_pp"])
+
+    def test_observed_outage_minutes_clipping_and_retention(self):
+        p=dict(self.p,b=self.p["a"]+600)
+        def stamp(offset):
+            return datetime.fromtimestamp(p["a"]+offset,timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000")
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.executescript("CREATE TABLE heartbeat(monitor_id INTEGER,time TEXT,status INTEGER);")
+            conn.executemany("INSERT INTO heartbeat VALUES (1,?,?)",
+                             [(stamp(offset),status) for offset,status in
+                              ((-60,0),(120,1),(300,2),(360,3),(420,0),(660,1))])
+        with closing(w.connect_readonly(self.db)) as conn:
+            self.assertAlmostEqual(w.read_outage_minutes(conn,1,p),6)
+            self.assertIsNone(w.read_outage_minutes(conn,2,p))
+            self.assertIsNone(w.read_outage_minutes(conn,1,dict(p,a=p["a"]-120)))
+            self.assertIsNone(w.read_outage_minutes(conn,1,dict(p,b=p["b"]+120)))
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("INSERT INTO heartbeat VALUES (1,?,1)",(stamp(0),))
+        with closing(w.connect_readonly(self.db)) as conn:
+            self.assertAlmostEqual(w.read_outage_minutes(conn,1,p),4)
+
+    def test_outage_totals_count_multitag_monitors_once_overall(self):
+        monitors,stats=w.read_source(self.cfg,[self.p])
+        for mid,m in monitors.items():
+            m["outage_minutes"]={self.p["start"]:float(mid)}
+        rows=w.make_rows(self.cfg,self.p,monitors,stats[self.p["start"]])
+        self.assertEqual(rows[0]["outage_minutes"],11)
+        self.assertEqual(next(r for r in rows if r["key"]=="tag:2")["outage_minutes"],3)
+
+    def test_invalid_login_url(self):
+        cfg=json.loads(self.cfg_path.read_text())
+        for url in (None,42,"javascript:alert(1)","/dashboard","https://user:pass@example.test", "https://example.test/a b"):
+            self.cfg_path.write_text(json.dumps(dict(cfg,kuma_url=url)))
+            with self.subTest(url=url),self.assertRaisesRegex(ValueError,"kuma_url"):
+                w.load_config(self.cfg_path)
     def test_ro_and_history(self):
         conn=w.connect_readonly(self.db)
         try:

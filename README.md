@@ -5,7 +5,28 @@ A weekly, read-only reporting job for **Uptime Kuma 2.x with SQLite**, running o
 ## What it produces
 
 - A single HTML email with overall uptime, composite uptime by tag, and every included monitor's uptime.
-- Recorded up/down check counts, hour-bucket coverage, target status, week-over-week change (percentage points), and estimated average response time per monitor.
+- SLA status, week-over-week change, recorded outage minutes, and average response time per monitor. The subject contains the report title and dates.
+
+Overall uptime is the equal-weight average of the available tag composite percentages,
+including the Untagged group. Each tag's composite uses `composite_method`. A monitor
+with multiple tags contributes to each tag, so it can influence multiple tag scores.
+Tags without data are excluded from the average and missing data remains flagged.
+
+Status is `Meets SLA` at or above `target_pct`, `Needs Review` below it, and `N/A`
+without checks. Partial data is flagged separately; SLA status uses recorded uptime.
+WoW remains a percentage-point change even though the email omits the unit suffix.
+
+Outage minutes use retained heartbeat timestamps: DOWN and PENDING status last until
+the next heartbeat; UP and MAINTENANCE do not count. Intervals are clipped to the
+report boundaries. Both boundary observations must be retained, otherwise minutes
+are N/A. This measures observed outages at polling precision, not exact failure times.
+Tag totals sum monitor-minutes; overlapping outages on different monitors add together.
+The overall duration counts each monitor once, regardless of tags. Incomplete totals
+are N/A. Outage minutes appear in the email; the existing CSV schema is preserved.
+
+`Avg ms` weights stored hourly ping means by successful checks, matching Kuma's
+aggregation. It was previously labeled an estimate because it uses aggregates,
+which can have rounding, instead of individual response samples.
 
 ## Requirements
 
@@ -170,6 +191,7 @@ All settings are in `/etc/kuma-weekly/config.json`, initially copied from [confi
 | Field | Meaning |
 | --- | --- |
 | title | Report heading, plain-text heading, and email subject prefix. Default `Weekly Uptime Report`. |
+| kuma_url | Your absolute HTTP/HTTPS Kuma URL, used for the `Login to Uptime Kuma` footer link. Default empty; set it to show the link. |
 | branding.organization | Optional organization name above the heading. Default empty. |
 | branding.logo_url | Optional absolute HTTPS image URL. Default empty (no logo). |
 | branding.accent_color | Heading color as `#RRGGBB`. Default `#172337`. Status colors retain their meaning. |
@@ -178,8 +200,8 @@ All settings are in `/etc/kuma-weekly/config.json`, initially copied from [confi
 | output_dir | Default `/var/lib/kuma-weekly`. Keep it private; if changed, ensure the directory exists and is writable. |
 | timezone | Default `America/New_York`. Used by the report and timer generator; regenerate and reload the timer after changing it. |
 | target_pct | Default 99.90%. |
-| min_hour_bucket_coverage_pct | Default 100. Rows with missing hourly buckets are flagged PARTIAL, with no pass/fail or WoW delta. Can be lowered deliberately if appropriate for long-interval monitoring. |
-| composite_method | `equal_monitor` recommended, or `check_weighted`. |
+| min_hour_bucket_coverage_pct | Default 100. Rows with missing hourly buckets are flagged PARTIAL and have no WoW delta. SLA status still compares recorded uptime with the target. Can be lowered deliberately if appropriate for long-interval monitoring. |
+| composite_method | Within each tag: `equal_monitor` (default) or `check_weighted`. Overall uptime always weights tag composites equally. |
 | tag_grouping | `name` groups by Kuma tag definition; `name_value` splits each tag into its assigned values. |
 | include_inactive_with_data | true: include monitors currently inactive if they recorded checks in the requested week. False: active monitors only. |
 | smtp.host, port | Your relay hostname/IP and TCP port. |
