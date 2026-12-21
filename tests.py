@@ -162,7 +162,7 @@ class ReportTests(unittest.TestCase):
         self.assertIsNone(index["overall"]["change_pp"])
         self.assertEqual(index["monitor:1"]["hours_with_data"],168)
         self.assertIn("'=missing",w.csv_bytes(rows).decode("utf-8-sig"))
-        self.assertIn("Composite uptime by tag",w.render(self.cfg,self.p,rows)[0])
+        self.assertIn("Composite Uptime by Tag",w.render(self.cfg,self.p,rows)[0])
 
     def test_current_week_boundaries(self):
         now=datetime(2026,12,18,22,37,tzinfo=timezone.utc)
@@ -231,7 +231,7 @@ class ReportTests(unittest.TestCase):
             self.assertNotIn(removed,body)
             self.assertNotIn(removed,plain)
         self.assertIn("Outage minutes",body)
-        self.assertIn("Avg ms",body)
+        self.assertIn("Avg Latency (ms)",body)
         self.assertIn('href="https://kuma.example.test/dashboard?a=1&amp;b=2">Login to Uptime Kuma</a>',body)
         with patch.object(w,"send_message") as smtp:
             w.send_email(self.cfg,self.p,rows,body,plain,range_text,None)
