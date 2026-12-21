@@ -32,15 +32,18 @@ are N/A. Outage minutes appear in the email; the existing CSV schema is preserve
 - `check_ratio` (default): up checks ÷ (up + down checks) from Kuma's hourly
   statistics. Kuma's counters do not separate PENDING from DOWN. Outage minutes are
   calculated as described above.
-- `heartbeat_time`: UP seconds ÷ (UP + DOWN seconds) from heartbeat intervals.
-  PENDING (retry) and MAINTENANCE time count toward neither, so a failure that
-  recovers within its retries does not reduce uptime. Each heartbeat's status lasts
-  until the next heartbeat, for at most 3 × the monitor's longer of interval and
-  retry interval. Longer silences (Kuma stopped, monitor paused) are unobserved,
-  and a row whose observed time is below `min_hour_bucket_coverage_pct` is PARTIAL.
-  Outage minutes count DOWN time only, under the same rules, and are N/A without a
-  heartbeat at or before the period start. With `check_weighted`, tag composites
-  weight by seconds instead of checks. The email notes the method.
+- `heartbeat_time`: UP seconds ÷ (UP + DOWN seconds) from heartbeat intervals,
+  for true downtime: PENDING (retry) is not down. Each heartbeat's status lasts
+  until the next heartbeat. Kuma 2 keeps every heartbeat only for about the last
+  day and afterwards only status changes (UP↔DOWN, maintenance). Older retries
+  that recovered leave no heartbeat and count as UP. Recent PENDING heartbeats
+  count toward neither. Downtime runs from the DOWN heartbeat to the recovering
+  UP heartbeat. Only hours with `stat_hourly` checks for the monitor count; other
+  hours (Kuma stopped, monitor paused) are unobserved, at hourly precision. Rows
+  whose observed time is below `min_hour_bucket_coverage_pct` are PARTIAL.
+  Outage minutes count DOWN time only, under the same rules, and are N/A without
+  a heartbeat at or before the period start. With `check_weighted`, tag
+  composites weight by seconds instead of checks. The email notes the method.
 
 Numbers from the two methods are never compared: after switching, WoW shows
 `Membership/method changed` until a saved week from the same method exists.

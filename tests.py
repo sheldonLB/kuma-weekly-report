@@ -272,7 +272,7 @@ class ReportTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError,"uptime_method"):
                     w.load_config(self.cfg_path)
 
-    def test_heartbeat_time_seconds_gap_cap_and_open_end(self):
+    def test_heartbeat_time_seconds_offline_hours_and_open_end(self):
         p=dict(self.p,b=self.p["a"]+600)
         def stamp(offset):
             return datetime.fromtimestamp(p["a"]+offset,timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000")
@@ -284,16 +284,15 @@ class ReportTests(unittest.TestCase):
         with closing(w.connect_readonly(self.db)) as conn:
             self.assertEqual(w.read_heartbeat_time(conn,1,p),
                              dict(down=300,up=180,pending=60,maintenance=60,retained=True))
-            # Each status holds at most 100 s; the rest is unobserved.
-            self.assertEqual(w.read_heartbeat_time(conn,1,p,gap=100),
-                             dict(down=140,up=100,pending=60,maintenance=60,retained=True))
-            # No heartbeat after the period end is needed.
-            later=w.read_heartbeat_time(conn,1,dict(p,b=p["a"]+800))
-            self.assertEqual(later["up"],180+140)
+            # The final UP holds to the period end, however far away; no later beat needed.
+            three=dict(p,b=p["a"]+3*3600)
+            self.assertEqual(w.read_heartbeat_time(conn,1,three)["up"],180+3*3600-660)
+            # Hours without stat_hourly checks (Kuma offline) are unobserved.
+            hours={p["a"],p["a"]+7200}
+            self.assertEqual(w.read_heartbeat_time(conn,1,three,hours),
+                             dict(down=120+240,up=180+3600-660+3600,pending=60,maintenance=60,retained=True))
             self.assertFalse(w.read_heartbeat_time(conn,1,dict(p,a=p["a"]-120))["retained"])
             self.assertIsNone(w.read_heartbeat_time(conn,2,p))
-        self.assertEqual(w.max_gap({"interval":60,"retry_interval":20}),180)
-        self.assertIsNone(w.max_gap({"interval":None,"retry_interval":0}))
 
     def test_heartbeat_time_rows_exclude_pending(self):
         self.cfg["uptime_method"]="heartbeat_time"
@@ -324,13 +323,37 @@ class ReportTests(unittest.TestCase):
         w.compare(rows,{r["key"]:r for r in old},"Saved prior report")
         self.assertEqual(monitor["comparison_basis"],"Membership/method changed")
         self.assertEqual(index["tag:1"]["comparison_basis"],"Membership/method changed")
-        # With a 60 s interval, sparse heartbeats leave most of the week unobserved.
+        # Without a heartbeat before the week starts, the time before the first
+        # heartbeat is unobserved: PARTIAL, and outage minutes are N/A.
         self.cfg["uptime_method"]="heartbeat_time"
         with closing(sqlite3.connect(self.db)) as conn, conn:
-            conn.execute("ALTER TABLE monitor ADD COLUMN interval INTEGER")
-            conn.execute("UPDATE monitor SET interval=60")
+            conn.execute("INSERT INTO heartbeat VALUES (2,?,1)",(stamp(a+3600),))
         rows,_=self.rows()
-        self.assertEqual(next(r for r in rows if r["key"]=="monitor:1")["quality"],"PARTIAL")
+        payments=next(r for r in rows if r["key"]=="monitor:2")
+        self.assertEqual(payments["uptime_pct"],100)
+        self.assertEqual(payments["quality"],"PARTIAL")
+        self.assertIsNone(payments["outage_minutes"])
+
+    def test_heartbeat_time_on_thinned_kuma_history(self):
+        # Kuma keeps only status changes for older history and every beat for the
+        # last day. Retries that recovered leave no beat behind, so they count as UP.
+        self.cfg["uptime_method"]="heartbeat_time"
+        def stamp(ts):
+            return datetime.fromtimestamp(ts,timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000")
+        a,b=self.p["a"],self.p["b"]
+        beats=[(a-86400,1),(a+86400,0),(a+86400+900,1)]  # One 15-minute DOWN on day 2.
+        recent=b-86400
+        beats+=[(t,1) for t in range(recent,b,60)]
+        beats[-120:-110]=[(t,2) for t,_ in beats[-120:-110]]  # 10 minutes of PENDING.
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.executescript("CREATE TABLE heartbeat(monitor_id INTEGER,time TEXT,status INTEGER);")
+            conn.executemany("INSERT INTO heartbeat VALUES (1,?,?)",[(stamp(t),s) for t,s in beats])
+        rows,_=self.rows()
+        monitor=next(r for r in rows if r["key"]=="monitor:1")
+        week=b-a
+        self.assertAlmostEqual(monitor["outage_minutes"],15)
+        self.assertAlmostEqual(monitor["uptime_pct"],100*(week-900-600)/(week-600))
+        self.assertEqual(monitor["quality"],"OK")
 
     def test_heartbeat_time_requires_heartbeat_table(self):
         self.cfg["uptime_method"]="heartbeat_time"

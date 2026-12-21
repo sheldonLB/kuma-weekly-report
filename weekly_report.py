@@ -152,11 +152,8 @@ def read_source(cfg, periods):
         heartbeat_time = cfg["uptime_method"] == "heartbeat_time"
         if heartbeat_time and not {"monitor_id", "time", "status"}.issubset(columns(conn, "heartbeat")):
             raise ValueError("uptime_method heartbeat_time requires the Kuma heartbeat table")
-        mon_cols = columns(conn, "monitor")
-        intervals = ", ".join(f'"{c}" AS {c}' if c in mon_cols else f"NULL AS {c}"
-                              for c in ("interval", "retry_interval"))
         monitors = {r["id"]: dict(r) for r in conn.execute(
-            f"SELECT id, name, type, active, {intervals} FROM monitor WHERE type <> 'group'")}
+            "SELECT id, name, type, active FROM monitor WHERE type <> 'group'")}
         tags = defaultdict(list)
         value = "mt.value" if "value" in mt_cols else "NULL"
         for r in conn.execute(f"""SELECT mt.monitor_id, t.id, t.name, {value} AS value
@@ -189,7 +186,8 @@ def read_source(cfg, periods):
             result[p["start"]] = stats
             for mid, monitor in monitors.items():
                 if heartbeat_time:
-                    hb = read_heartbeat_time(conn, mid, p, max_gap(monitor))
+                    hours = {r["timestamp"] for r in stats.get(mid, [])}
+                    hb = read_heartbeat_time(conn, mid, p, hours)
                     monitor.setdefault("heartbeat", {})[p["start"]] = hb
                     outage = hb["down"] / 60 if hb and hb["retained"] else None
                 else:
@@ -199,22 +197,27 @@ def read_source(cfg, periods):
     return monitors, result
 
 
-GAP_FACTOR = 3
-
-def max_gap(monitor):
-    """Longest a heartbeat's status is trusted to hold: GAP_FACTOR check intervals."""
-    seconds = [v for v in (monitor.get("interval"), monitor.get("retry_interval"))
-               if isinstance(v, (int, float)) and v > 0]
-    return GAP_FACTOR * max(seconds) if seconds else None
-
-
-def read_heartbeat_time(conn, monitor_id, p, gap=None):
+def read_heartbeat_time(conn, monitor_id, p, hours=None):
     """Seconds spent in each status during the period, from heartbeat intervals.
 
-    A heartbeat's status holds until the next heartbeat, but for at most `gap`
-    seconds; longer silences (Kuma stopped, monitor paused) count as unobserved.
-    `retained` is True when a heartbeat at or before the period start exists.
+    Kuma thins old heartbeats down to status changes (UP<->DOWN, maintenance), so
+    a heartbeat's status holds until the next heartbeat however far away it is.
+    Only time inside `hours` (UTC hour starts with stat_hourly checks, i.e. Kuma
+    was running the monitor) is counted; other time is unobserved. None counts
+    all time. `retained` is True when a heartbeat at or before the period start exists.
     """
+    def observed(s, e):
+        s, e = max(s, p["a"]), min(e, p["b"])
+        if e <= s:
+            return 0.0
+        if hours is None:
+            return e - s
+        total, h = 0.0, int(s // 3600 * 3600)
+        while h < e:
+            if h in hours:
+                total += min(e, h + 3600) - max(s, h)
+            h += 3600
+        return total
     def stamp(ts):
         return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000000")
     def timestamp(value):
@@ -231,8 +234,7 @@ def read_heartbeat_time(conn, monitor_id, p, gap=None):
     for beat, t, following in zip(beats, times, times[1:]):
         if beat["status"] not in totals:
             return None
-        stop = min(following, t + gap) if gap else following
-        totals[beat["status"]] += max(0.0, min(stop, p["b"]) - max(t, p["a"]))
+        totals[beat["status"]] += observed(t, following)
     return dict(down=totals[0], up=totals[1], pending=totals[2], maintenance=totals[3],
                 retained=previous is not None)
 
