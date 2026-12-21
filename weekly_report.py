@@ -492,7 +492,7 @@ def render(cfg,p,rows):
     def table(items, individual):
         headers = ["Monitor" if individual else "Tag", "Uptime","WoW","Outage minutes","Status"]
         if individual:
-            headers += ["Avg Latency","Tags"]
+            headers += ["Avg Latency (ms)","Tags"]
         else:
             headers.insert(1,"Monitors Reporting")
         h = "".join(f'<th style="background:#edf2f7;padding:8px;text-align:left;border-bottom:1px solid #cbd5e1">{esc(x)}</th>' for x in headers)
