@@ -220,6 +220,9 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(index["monitor:2"]["target_status"],"Meets SLA")
         self.assertEqual(index["monitor:5"]["target_status"],"Needs Review")
         self.assertEqual(index["monitor:3"]["target_status"],"N/A")
+        self.assertEqual(index["tag:2"]["target_status"],"Meets SLA")
+        self.assertEqual(index["tag:untagged"]["target_status"],"SLA Not Met")
+        self.assertEqual(index["overall"]["target_status"],"SLA Not Met")
         tags=[r for r in rows if r["scope"]=="tag" and r["uptime_pct"] is not None]
         self.assertAlmostEqual(rows[0]["uptime_pct"],sum(r["uptime_pct"] for r in tags)/len(tags))
         w.compare(rows,{r["key"]:r for r in prev},"Saved prior report")

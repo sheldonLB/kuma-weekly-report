@@ -12,8 +12,9 @@ including the Untagged group. Each tag's composite uses `composite_method`. A mo
 with multiple tags contributes to each tag, so it can influence multiple tag scores.
 Tags without data are excluded from the average and missing data remains flagged.
 
-Status is `Meets SLA` at or above `target_pct`, `Needs Review` below it, and `N/A`
-without checks. Partial data is flagged separately; SLA status uses recorded uptime.
+Status is `Meets SLA` at or above `target_pct`. Below target, tag composites and the
+overall row use `SLA Not Met`; individual monitors use `Needs Review`. Without checks,
+status is `N/A`. Partial data is flagged separately; SLA status uses recorded uptime.
 WoW remains a percentage-point change even though the email omits the unit suffix.
 
 Outage minutes use retained heartbeat timestamps: DOWN and PENDING status last until

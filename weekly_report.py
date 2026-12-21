@@ -289,7 +289,8 @@ def make_rows(cfg, p, monitors, stats):
         else:
             r["quality"] = "OK"
         if r["uptime_pct"] is not None:
-            r["target_status"] = "Meets SLA" if r["uptime_pct"] >= cfg["target_pct"] else "Needs Review"
+            below_target = "Needs Review" if r["scope"] == "monitor" else "SLA Not Met"
+            r["target_status"] = "Meets SLA" if r["uptime_pct"] >= cfg["target_pct"] else below_target
         r.update(week_start=p["start"].isoformat(),week_end=(p["end"]-timedelta(days=1)).isoformat(),
                  timezone=p["timezone"],start_utc=datetime.fromtimestamp(p["a"],timezone.utc).isoformat(),
                  end_utc_exclusive=datetime.fromtimestamp(p["b"],timezone.utc).isoformat(),
@@ -402,15 +403,15 @@ def render(cfg,p,rows):
     def table(items, individual):
         headers = ["Monitor" if individual else "Tag", "Uptime","WoW","Outage minutes","Status"]
         if individual:
-            headers += ["Avg ms","Tags"]
+            headers += ["Avg Latency","Tags"]
         else:
-            headers.insert(1,"Monitors w/data")
+            headers.insert(1,"Monitors Reporting")
         h = "".join(f'<th style="background:#edf2f7;padding:8px;text-align:left;border-bottom:1px solid #cbd5e1">{esc(x)}</th>' for x in headers)
         body = []
         for r in items:
             delta = r["change_pp"]
             status = r["target_status"]
-            color = "#087443" if status=="Meets SLA" else "#a12626" if status=="Needs Review" else "#795500"
+            color = "#087443" if status=="Meets SLA" else "#a12626" if status in ("Needs Review", "SLA Not Met") else "#795500"
             vals = [r["name"] + (" (inactive now)" if individual and not r["active_now"] else ""),fmt(r["uptime_pct"],"%"),"N/A" if delta is None else f"{delta:+.2f}",fmt(r["outage_minutes"]),status]
             if individual: vals += [fmt(r["avg_response_ms_est"],"",1),r["tags"] or "Untagged"]
             else: vals.insert(1,f"{r['monitors_with_data']}/{r['monitor_count']}")
@@ -427,11 +428,11 @@ def render(cfg,p,rows):
         warning += '<p style="background:#fff4d8;padding:12px;color:#795500"><strong>No recorded monitoring data.</strong> Verify monitor history retention, database path, and reporting period.</p>'
     delta=overall["change_pp"]
     summary = [
-        ("Overall uptime",fmt(overall["uptime_pct"],"%")),
-        ("Week over week","N/A" if delta is None else f"{delta:+.2f}"),
-        ("Monitors with data",f"{overall['monitors_with_data']}/{overall['monitor_count']}"),
+        ("Overall Uptime",fmt(overall["uptime_pct"],"%")),
+        ("Week over Week","N/A" if delta is None else f"{delta:+.2f}"),
+        ("Monitors Reporting",f"{overall['monitors_with_data']}/{overall['monitor_count']}"),
         ("Needs Review",str(below)),
-        ("Outage minutes",fmt(overall["outage_minutes"])),
+        ("Outage Minutes",fmt(overall["outage_minutes"])),
     ]
     cards="".join(f'<td style="padding:12px;background:#f1f5f9;border:3px solid white"><small>{esc(a)}</small><br><strong style="font-size:21px">{esc(b)}</strong></td>' for a,b in summary)
     html_body = f"""<!doctype html><html><head><meta charset="utf-8"><title>{esc(title)}</title></head>
@@ -439,12 +440,12 @@ def render(cfg,p,rows):
 {logo}{organization_html}<h1 style="font-size:24px;margin-bottom:4px;color:{accent}">{esc(title)}</h1><p style="margin-top:0;color:#526076">{esc(range_text)} | {esc(p['timezone'])} | Target {esc(target)}</p>
 <table width="100%" cellspacing="0"><tr>{cards}</tr></table>
 <p>Overall data quality: <strong>{esc(overall['quality'])}</strong> · Comparison: {esc(overall['comparison_basis'])}</p>{warning}
-<h2 style="color:{accent}">Composite uptime by tag</h2>{table(tags,False)}
+<h2 style="color:{accent}">Composite Uptime by Tag</h2>{table(tags,False)}
 <h2 style="color:{accent}">Individual monitors</h2>{table(monitors,True)}
 {footer_html}
 {login_html}{f'<p>{esc(csv_note.strip())}</p>' if csv_note else ''}</body></html>"""
     plain = [title,range_text+" | "+p["timezone"],"","Overall uptime: "+fmt(overall["uptime_pct"],"%"),"Data quality: "+overall["quality"],"Target: "+target,""]
-    for group,items in (("Composite uptime by tag",tags),("Individual monitors",monitors)):
+    for group,items in (("Composite Uptime by Tag",tags),("Individual Monitors",monitors)):
         plain.append(group)
         for r in items:
             delta=r["change_pp"]
